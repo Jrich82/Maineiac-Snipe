@@ -1,0 +1,620 @@
+import { useState, useEffect, useRef, useCallback } from 'react'
+import { api } from './api.js'
+
+// ─── THEME CONSTANTS ──────────────────────────────────────
+const C = {
+  green: '#00ff9d', red: '#ff3d5a', amber: '#ffaa00',
+  blue: '#2d7fff', purple: '#8855ff', cyan: '#00ccff',
+  muted: '#3d5566', text: '#b8ccd8',
+}
+
+// ─── SHARED STYLES ────────────────────────────────────────
+const S = {
+  app: {
+    display: 'flex', flexDirection: 'column', height: '100vh',
+    background: '#060a0f', overflow: 'hidden', position: 'relative',
+  },
+  header: {
+    display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+    padding: '10px 20px', borderBottom: '1px solid #1a2a3a',
+    background: '#0a1018', flexShrink: 0, zIndex: 10,
+  },
+  logo: {
+    fontFamily: "'Bebas Neue', sans-serif", fontSize: 26, letterSpacing: 2,
+    color: '#fff', display: 'flex', alignItems: 'center', gap: 10,
+  },
+  panel: {
+    background: '#0a1018', display: 'flex', flexDirection: 'column',
+    overflow: 'hidden', borderRight: '1px solid #1a2a3a',
+  },
+  panelHeader: {
+    display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+    padding: '9px 14px', borderBottom: '1px solid #1a2a3a',
+    background: '#0f1825', flexShrink: 0,
+  },
+  panelTitle: {
+    fontSize: 9, fontWeight: 700, textTransform: 'uppercase',
+    letterSpacing: 2, color: C.muted, display: 'flex', alignItems: 'center', gap: 6,
+  },
+  btn: (variant = 'default') => ({
+    padding: '5px 12px', borderRadius: 3, fontSize: 10, fontWeight: 700,
+    textTransform: 'uppercase', letterSpacing: 0.5, border: '1px solid',
+    cursor: 'pointer', transition: 'all 0.15s',
+    ...(variant === 'green' ? {
+      background: 'rgba(0,255,157,0.1)', borderColor: C.green, color: C.green,
+    } : variant === 'red' ? {
+      background: 'rgba(255,61,90,0.1)', borderColor: C.red, color: C.red,
+    } : variant === 'amber' ? {
+      background: 'rgba(255,170,0,0.1)', borderColor: C.amber, color: C.amber,
+    } : {
+      background: 'transparent', borderColor: '#223344', color: C.muted,
+    }),
+  }),
+  tag: (color) => ({
+    fontSize: 8, fontWeight: 700, textTransform: 'uppercase', letterSpacing: 0.5,
+    padding: '1px 5px', borderRadius: 2,
+    background: `${color}22`, color: color,
+  }),
+}
+
+// ─── HELPER: Score color ──────────────────────────────────
+function scoreColor(s) {
+  if (s >= 70) return C.green
+  if (s >= 50) return C.amber
+  return C.red
+}
+
+// ─── HELPER: Format time ago ─────────────────────────────
+function timeAgo(iso) {
+  if (!iso) return ''
+  const secs = Math.floor((Date.now() - new Date(iso)) / 1000)
+  if (secs < 60) return `${secs}s ago`
+  if (secs < 3600) return `${Math.floor(secs/60)}m ago`
+  return `${Math.floor(secs/3600)}h ago`
+}
+
+// ─── LIVE DOT ─────────────────────────────────────────────
+function LiveDot({ color = C.green, size = 7 }) {
+  return (
+    <div style={{
+      width: size, height: size, borderRadius: '50%', background: color,
+      boxShadow: `0 0 6px ${color}`, animation: 'pulse 1.5s infinite', flexShrink: 0,
+    }} />
+  )
+}
+
+// ─── STAT CARD ────────────────────────────────────────────
+function StatCard({ label, value, sub, color }) {
+  return (
+    <div style={{ background: '#0a1018', padding: '12px 16px', borderRight: '1px solid #1a2a3a' }}>
+      <div style={{ fontSize: 8, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 4 }}>
+        {label}
+      </div>
+      <div style={{ fontFamily: "'Bebas Neue', sans-serif", fontSize: 24, color: color || C.text, letterSpacing: 1 }}>
+        {value}
+      </div>
+      {sub && <div style={{ fontSize: 10, color: color || C.muted, marginTop: 2 }}>{sub}</div>}
+    </div>
+  )
+}
+
+// ─── TOKEN ROW ────────────────────────────────────────────
+function TokenRow({ token, onSnipe, sniped }) {
+  const [hovered, setHovered] = useState(false)
+  const sc = token.score || 0
+
+  return (
+    <div
+      className="fade-in"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      style={{
+        display: 'grid', gridTemplateColumns: '1fr 70px 70px 55px 60px 80px',
+        alignItems: 'center', gap: 8, padding: '8px 14px',
+        borderBottom: '1px solid #111d28',
+        background: hovered ? '#0f1825' : sniped ? 'rgba(0,255,157,0.03)' : 'transparent',
+        transition: 'background 0.1s',
+        borderLeft: sniped ? `2px solid ${C.green}` : '2px solid transparent',
+      }}
+    >
+      {/* Name + tags */}
+      <div style={{ overflow: 'hidden' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginBottom: 2 }}>
+          <span style={{ color: '#fff', fontWeight: 700, fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {token.symbol || token.name}
+          </span>
+          {token.lp_locked && <span style={S.tag(C.green)}>LP🔒</span>}
+          {token.buy_tax === 0 && token.sell_tax === 0 && <span style={S.tag(C.blue)}>0% TAX</span>}
+        </div>
+        <div style={{ fontSize: 9, color: C.muted, fontFamily: "'IBM Plex Mono'" }}>
+          {token.address ? `${token.address.slice(0,8)}...${token.address.slice(-4)}` : ''}
+        </div>
+      </div>
+
+      {/* MC */}
+      <div style={{ textAlign: 'right' }}>
+        <div style={{ fontSize: 11, fontWeight: 700, color: C.amber }}>
+          ${token.market_cap ? (token.market_cap >= 1000 ? `${(token.market_cap/1000).toFixed(1)}K` : token.market_cap.toFixed(0)) : '—'}
+        </div>
+        <div style={{ fontSize: 8, color: C.muted }}>MC</div>
+      </div>
+
+      {/* Holders */}
+      <div style={{ textAlign: 'right' }}>
+        <div style={{ fontSize: 11, fontWeight: 700 }}>{token.holders ?? '—'}</div>
+        <div style={{ fontSize: 8, color: C.muted }}>HOLDERS</div>
+      </div>
+
+      {/* Score */}
+      <div style={{ textAlign: 'right' }}>
+        <div style={{ fontSize: 13, fontWeight: 700, color: scoreColor(sc) }}>{sc}</div>
+        <div style={{ fontSize: 8, color: C.muted }}>SCORE</div>
+      </div>
+
+      {/* Age */}
+      <div style={{ fontSize: 9, color: C.muted, textAlign: 'right' }}>
+        {timeAgo(token.timestamp)}
+      </div>
+
+      {/* Snipe button */}
+      <button
+        onClick={() => !sniped && onSnipe(token)}
+        style={{
+          ...S.btn(sniped ? 'default' : 'green'),
+          fontSize: 9, padding: '4px 8px',
+          opacity: sniped ? 0.5 : 1,
+          cursor: sniped ? 'default' : 'pointer',
+        }}
+      >
+        {sniped ? '✓ SNIPED' : '⚡ SNIPE'}
+      </button>
+    </div>
+  )
+}
+
+// ─── POSITION CARD ────────────────────────────────────────
+function PositionCard({ pos, onClose }) {
+  const entry   = pos.entry_price || 0
+  const current = pos.current_price || entry
+  const pnlPct  = entry > 0 ? ((current - entry) / entry * 100) : 0
+  const isPos   = pnlPct >= 0
+  const barPct  = Math.min(100, Math.abs(pnlPct))
+
+  return (
+    <div style={{
+      margin: '8px 14px', padding: 12, border: `1px solid ${isPos ? '#1a3a2a' : '#3a1a1a'}`,
+      borderRadius: 4, background: isPos ? 'rgba(0,255,157,0.03)' : 'rgba(255,61,90,0.03)',
+      animation: 'slideIn 0.3s ease',
+    }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+        <div>
+          <div style={{ fontSize: 14, fontWeight: 700, color: '#fff' }}>{pos.symbol}</div>
+          <div style={{ fontSize: 9, color: C.muted, marginTop: 2 }}>{pos.amount_sol} SOL entry · score {pos.score}</div>
+        </div>
+        <div style={{ textAlign: 'right' }}>
+          <div style={{ fontSize: 15, fontWeight: 700, color: isPos ? C.green : C.red }}>
+            {isPos ? '+' : ''}{pnlPct.toFixed(1)}%
+          </div>
+          <div style={{ fontSize: 10, color: isPos ? C.green2 : C.red, marginTop: 1 }}>
+            {isPos ? '+' : ''}{(pos.amount_sol * pnlPct / 100).toFixed(3)} SOL
+          </div>
+        </div>
+      </div>
+
+      {/* Progress bar */}
+      <div style={{ height: 2, background: '#1a2a3a', borderRadius: 2, marginBottom: 10, overflow: 'hidden' }}>
+        <div style={{
+          height: '100%', width: `${barPct}%`, borderRadius: 2,
+          background: isPos ? C.green : C.red,
+          boxShadow: isPos ? `0 0 6px ${C.green}` : 'none',
+          transition: 'width 0.5s ease',
+        }} />
+      </div>
+
+      {/* Details row */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 8, marginBottom: 10 }}>
+        {[
+          { label: 'Entry', val: `$${entry.toFixed(6)}` },
+          { label: 'Current', val: `$${current.toFixed(6)}`, color: isPos ? C.green : C.red },
+          { label: 'Tokens', val: pos.tokens_out ? (pos.tokens_out / 1e6).toFixed(2) + 'M' : '—' },
+        ].map((d, i) => (
+          <div key={i}>
+            <div style={{ fontSize: 8, color: C.muted, textTransform: 'uppercase' }}>{d.label}</div>
+            <div style={{ fontSize: 11, fontWeight: 700, color: d.color || C.text, marginTop: 2 }}>{d.val}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* Actions */}
+      <div style={{ display: 'flex', gap: 6 }}>
+        <button style={{ ...S.btn('red'), flex: 1, textAlign: 'center' }} onClick={() => onClose(pos.address)}>
+          Close Position
+        </button>
+      </div>
+    </div>
+  )
+}
+
+// ─── LOG PANEL ────────────────────────────────────────────
+function LogPanel({ logs }) {
+  const ref = useRef(null)
+
+  useEffect(() => {
+    if (ref.current) ref.current.scrollTop = 0
+  }, [logs.length])
+
+  const typeColor = { BUY: C.green, SELL: C.red, SNIPE: C.purple, WARN: C.amber, INFO: C.blue }
+
+  return (
+    <div ref={ref} style={{ flex: 1, overflow: 'auto', padding: '4px 0' }}>
+      {logs.length === 0 && (
+        <div style={{ padding: '20px 14px', color: C.muted, fontSize: 11, textAlign: 'center' }}>
+          Waiting for activity...
+        </div>
+      )}
+      {logs.map((log, i) => (
+        <div key={i} style={{
+          display: 'flex', gap: 10, padding: '3px 14px',
+          borderBottom: '1px solid rgba(26,42,58,0.5)',
+          fontSize: 10,
+        }}>
+          <span style={{ color: C.muted, flexShrink: 0, fontFamily: "'IBM Plex Mono'" }}>{log.time}</span>
+          <span style={{ width: 46, fontWeight: 700, color: typeColor[log.type] || C.text, flexShrink: 0 }}>
+            {log.type}
+          </span>
+          <span style={{ color: C.text }}>{log.msg}</span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+// ─── COPY TRADING PANEL ───────────────────────────────────
+function CopyPanel({ wallets, onAdd, onRemove }) {
+  const [input, setInput] = useState('')
+
+  return (
+    <div style={{ flex: 1, overflow: 'auto', padding: 14 }}>
+      {/* Add wallet */}
+      <div style={{ display: 'flex', gap: 6, marginBottom: 14 }}>
+        <input
+          value={input}
+          onChange={e => setInput(e.target.value)}
+          placeholder="Paste wallet address..."
+          style={{
+            flex: 1, background: '#162030', border: '1px solid #223344', borderRadius: 3,
+            padding: '7px 10px', color: C.text, fontSize: 11, outline: 'none',
+          }}
+        />
+        <button
+          style={S.btn('green')}
+          onClick={() => { if(input.trim()) { onAdd(input.trim()); setInput('') } }}
+        >
+          Watch
+        </button>
+      </div>
+
+      {/* Watched wallets */}
+      {wallets.length === 0 ? (
+        <div style={{ color: C.muted, fontSize: 11, textAlign: 'center', marginTop: 20 }}>
+          No wallets being watched yet.<br />
+          <span style={{ fontSize: 10 }}>Paste a Solana wallet address above to start copying their trades.</span>
+        </div>
+      ) : wallets.map((w, i) => (
+        <div key={i} style={{
+          display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+          padding: '10px 12px', border: '1px solid #1a3a5a', borderRadius: 4,
+          background: 'rgba(45,127,255,0.04)', marginBottom: 6,
+        }}>
+          <div>
+            <div style={{ fontSize: 11, fontWeight: 700, color: C.blue }}>
+              {w.slice(0, 8)}...{w.slice(-6)}
+            </div>
+            <div style={{ fontSize: 9, color: C.muted, marginTop: 2 }}>● Live copying</div>
+          </div>
+          <button style={S.btn('red')} onClick={() => onRemove(w)}>Remove</button>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+// ─── CONNECTION STATUS ────────────────────────────────────
+function ConnectionBanner({ connected }) {
+  if (connected) return null
+  return (
+    <div style={{
+      background: '#2a0a0a', borderBottom: '1px solid #3a1010',
+      padding: '6px 20px', fontSize: 10, color: C.red, textAlign: 'center',
+    }}>
+      ⚠️ Cannot connect to bot at localhost:8000 — make sure the bot is running:
+      <code style={{ marginLeft: 8, color: C.amber }}>python -m uvicorn api.server:app --reload --port 8000</code>
+    </div>
+  )
+}
+
+// ─── MAIN APP ─────────────────────────────────────────────
+export default function App() {
+  const [tab, setTab]           = useState('scanner')
+  const [tokens, setTokens]     = useState([])
+  const [positions, setPositions] = useState([])
+  const [logs, setLogs]         = useState([])
+  const [status, setStatus]     = useState(null)
+  const [wallets, setWallets]   = useState([])
+  const [sniped, setSniped]     = useState({})
+  const [connected, setConnected] = useState(true)
+  const [filter, setFilter]     = useState({ minScore: 0, lpOnly: false, noTax: false })
+
+  // ── Poll the API every 2 seconds ──────────────────────────
+  const fetchAll = useCallback(async () => {
+    const [s, t, p, l, w] = await Promise.all([
+      api.getStatus(), api.getTokens(), api.getPositions(),
+      api.getLogs(),   api.getWallets(),
+    ])
+    setConnected(s !== null)
+    if (s) setStatus(s)
+    if (t) setTokens(t)
+    if (p) setPositions(p)
+    if (l) setLogs(l)
+    if (w) setWallets(w.wallets || [])
+  }, [])
+
+  useEffect(() => {
+    fetchAll()
+    const id = setInterval(fetchAll, 2000)
+    return () => clearInterval(id)
+  }, [fetchAll])
+
+  // ── Actions ───────────────────────────────────────────────
+  const handleSnipe = async (token) => {
+    setSniped(p => ({ ...p, [token.address]: true }))
+    await api.manualSnipe(token.address, token.symbol)
+    setTimeout(fetchAll, 500)
+  }
+
+  const handleClose = async (address) => {
+    await api.closePosition(address)
+    setTimeout(fetchAll, 500)
+  }
+
+  const handleToggleBot = async () => {
+    if (!status) return
+    await api.toggleBot(!status.active)
+    setTimeout(fetchAll, 300)
+  }
+
+  const handleWatchWallet = async (address) => {
+    await api.watchWallet(address)
+    setTimeout(fetchAll, 300)
+  }
+
+  const handleUnwatchWallet = async (address) => {
+    await api.unwatchWallet(address)
+    setTimeout(fetchAll, 300)
+  }
+
+  // ── Derived stats ─────────────────────────────────────────
+  const winRate = status
+    ? (status.trades_today > 0 ? Math.round(status.wins / status.trades_today * 100) : 0)
+    : 0
+
+  const filteredTokens = tokens.filter(t => {
+    if (filter.minScore && (t.score || 0) < filter.minScore) return false
+    if (filter.lpOnly && !t.lp_locked) return false
+    if (filter.noTax && (t.buy_tax > 0 || t.sell_tax > 0)) return false
+    return true
+  })
+
+  const isActive = status?.active ?? false
+
+  // ── Scanline effect ───────────────────────────────────────
+  const TABS = ['scanner', 'positions', 'copy', 'log']
+  const TAB_LABELS = { scanner: '⚡ Scanner', positions: `📊 Positions (${positions.length})`, copy: '👁 Copy Trade', log: '📋 Log' }
+
+  return (
+    <div style={S.app}>
+      {/* Scanline overlay */}
+      <div style={{
+        position: 'fixed', top: 0, left: 0, right: 0, height: 2,
+        background: 'linear-gradient(transparent, rgba(0,255,157,0.03), transparent)',
+        animation: 'scanline 8s linear infinite', pointerEvents: 'none', zIndex: 999,
+      }} />
+
+      {/* Connection banner */}
+      <ConnectionBanner connected={connected} />
+
+      {/* Header */}
+      <header style={S.header}>
+        <div style={S.logo}>
+          <LiveDot size={8} color={isActive ? C.green : C.amber} />
+          MAINEIAC
+          <span style={{ color: C.green }}>SNIPE</span>
+        </div>
+
+        {/* Stats */}
+        <div style={{ display: 'flex', gap: 28 }}>
+          {[
+            { label: 'P&L TODAY', val: status ? `${status.total_pnl_sol >= 0 ? '+' : ''}${status.total_pnl_sol.toFixed(3)} SOL` : '—', color: status?.total_pnl_sol >= 0 ? C.green : C.red },
+            { label: 'TRADES', val: status?.trades_today ?? '—' },
+            { label: 'WIN RATE', val: status ? `${winRate}%` : '—', color: winRate >= 50 ? C.green : C.red },
+            { label: 'TOKENS SEEN', val: tokens.length },
+          ].map((s, i) => (
+            <div key={i} style={{ textAlign: 'right' }}>
+              <div style={{ fontSize: 8, color: C.muted, textTransform: 'uppercase', letterSpacing: 1 }}>{s.label}</div>
+              <div style={{ fontSize: 14, fontWeight: 700, color: s.color || C.text, marginTop: 1 }}>{s.val}</div>
+            </div>
+          ))}
+        </div>
+
+        {/* Controls */}
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <button
+            style={S.btn(isActive ? 'green' : 'amber')}
+            onClick={handleToggleBot}
+          >
+            {isActive ? '● BOT ACTIVE' : '⏸ BOT PAUSED'}
+          </button>
+        </div>
+      </header>
+
+      {/* Stat bar */}
+      <div style={{
+        display: 'grid', gridTemplateColumns: 'repeat(5,1fr)',
+        borderBottom: '1px solid #1a2a3a', flexShrink: 0,
+      }}>
+        <StatCard label="Open Positions" value={positions.length} sub={positions.length > 0 ? `${positions.length} active` : 'none'} color={positions.length > 0 ? C.amber : C.muted} />
+        <StatCard label="Wins Today" value={status?.wins ?? 0} color={C.green} />
+        <StatCard label="Losses Today" value={status?.losses ?? 0} color={C.red} />
+        <StatCard label="Watching Wallets" value={wallets.length} color={C.blue} />
+        <StatCard label="Bot Status" value={isActive ? 'LIVE' : 'PAUSED'} color={isActive ? C.green : C.amber} />
+      </div>
+
+      {/* Tabs */}
+      <div style={{
+        display: 'flex', gap: 0, borderBottom: '1px solid #1a2a3a',
+        background: '#0a1018', flexShrink: 0,
+      }}>
+        {TABS.map(t => (
+          <button
+            key={t}
+            onClick={() => setTab(t)}
+            style={{
+              padding: '9px 18px', fontSize: 10, fontWeight: 700,
+              textTransform: 'uppercase', letterSpacing: 1, border: 'none',
+              borderBottom: tab === t ? `2px solid ${C.green}` : '2px solid transparent',
+              background: 'transparent', color: tab === t ? C.green : C.muted,
+              cursor: 'pointer', transition: 'all 0.15s',
+            }}
+          >
+            {TAB_LABELS[t]}
+          </button>
+        ))}
+      </div>
+
+      {/* Main content */}
+      <div style={{ flex: 1, overflow: 'hidden', display: 'flex', minHeight: 0 }}>
+
+        {/* ── SCANNER TAB ──────────────────────────────── */}
+        {tab === 'scanner' && (
+          <div style={{ display: 'flex', flex: 1, minWidth: 0 }}>
+            {/* Token feed */}
+            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+              {/* Filter bar */}
+              <div style={{
+                display: 'flex', gap: 8, alignItems: 'center',
+                padding: '8px 14px', borderBottom: '1px solid #1a2a3a',
+                background: '#0f1825', flexShrink: 0,
+              }}>
+                <span style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1 }}>Filters:</span>
+                {[
+                  { label: '🔒 LP Locked', key: 'lpOnly' },
+                  { label: '0% Tax',       key: 'noTax' },
+                ].map(f => (
+                  <button
+                    key={f.key}
+                    onClick={() => setFilter(p => ({ ...p, [f.key]: !p[f.key] }))}
+                    style={{
+                      ...S.btn(filter[f.key] ? 'green' : 'default'),
+                      fontSize: 9, padding: '3px 8px',
+                    }}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 'auto' }}>
+                  <span style={{ fontSize: 9, color: C.muted }}>MIN SCORE</span>
+                  <input
+                    type="range" min={0} max={100} value={filter.minScore}
+                    onChange={e => setFilter(p => ({ ...p, minScore: +e.target.value }))}
+                    style={{ width: 80, accentColor: C.green }}
+                  />
+                  <span style={{ fontSize: 10, color: C.amber, fontWeight: 700, width: 24 }}>{filter.minScore}</span>
+                </div>
+                <div style={{ fontSize: 9, color: C.muted }}>
+                  {filteredTokens.length} tokens
+                </div>
+              </div>
+
+              {/* Column headers */}
+              <div style={{
+                display: 'grid', gridTemplateColumns: '1fr 70px 70px 55px 60px 80px',
+                gap: 8, padding: '5px 14px',
+                borderBottom: '1px solid #1a2a3a', background: '#0a1018', flexShrink: 0,
+              }}>
+                {['TOKEN', 'MARKET CAP', 'HOLDERS', 'SCORE', 'AGE', ''].map((h, i) => (
+                  <div key={i} style={{ fontSize: 8, color: C.muted, textTransform: 'uppercase', letterSpacing: 1, textAlign: i > 0 ? 'right' : 'left' }}>{h}</div>
+                ))}
+              </div>
+
+              {/* Rows */}
+              <div style={{ flex: 1, overflow: 'auto' }}>
+                {filteredTokens.length === 0 ? (
+                  <div style={{ padding: 30, textAlign: 'center', color: C.muted, fontSize: 11 }}>
+                    {connected ? 'Waiting for tokens...' : 'Bot is not running. Start it in PowerShell.'}
+                  </div>
+                ) : filteredTokens.map(t => (
+                  <TokenRow
+                    key={t.address || t.name}
+                    token={t}
+                    onSnipe={handleSnipe}
+                    sniped={!!sniped[t.address]}
+                  />
+                ))}
+              </div>
+            </div>
+
+            {/* Right sidebar - log */}
+            <div style={{ width: 320, ...S.panel, borderLeft: '1px solid #1a2a3a', borderRight: 'none' }}>
+              <div style={S.panelHeader}>
+                <div style={S.panelTitle}>
+                  <LiveDot size={5} /> Live Log
+                </div>
+              </div>
+              <LogPanel logs={logs} />
+            </div>
+          </div>
+        )}
+
+        {/* ── POSITIONS TAB ────────────────────────────── */}
+        {tab === 'positions' && (
+          <div style={{ flex: 1, overflow: 'auto' }}>
+            {positions.length === 0 ? (
+              <div style={{ padding: 40, textAlign: 'center', color: C.muted }}>
+                <div style={{ fontSize: 32, marginBottom: 10 }}>📭</div>
+                <div style={{ fontSize: 13 }}>No open positions</div>
+                <div style={{ fontSize: 11, marginTop: 6 }}>Snipe a token from the Scanner tab to open a position</div>
+              </div>
+            ) : positions.map(p => (
+              <PositionCard key={p.address} pos={p} onClose={handleClose} />
+            ))}
+          </div>
+        )}
+
+        {/* ── COPY TRADE TAB ───────────────────────────── */}
+        {tab === 'copy' && (
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+            <div style={{ ...S.panelHeader, borderBottom: '1px solid #1a2a3a' }}>
+              <div style={S.panelTitle}>Copy Trading — Watch wallets and mirror their buys</div>
+            </div>
+            <CopyPanel
+              wallets={wallets}
+              onAdd={handleWatchWallet}
+              onRemove={handleUnwatchWallet}
+            />
+          </div>
+        )}
+
+        {/* ── LOG TAB ──────────────────────────────────── */}
+        {tab === 'log' && (
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+            <div style={S.panelHeader}>
+              <div style={S.panelTitle}><LiveDot size={5} /> Full Activity Log</div>
+              <button style={S.btn()} onClick={() => setLogs([])}>Clear</button>
+            </div>
+            <LogPanel logs={logs} />
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

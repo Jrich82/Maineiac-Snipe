@@ -1,0 +1,159 @@
+"""
+api/server.py — FastAPI Backend Server
+
+This is the bridge between the Python bot and your React dashboard.
+The dashboard makes HTTP requests here to get live data and send commands.
+
+Endpoints:
+  GET  /status          → bot status, P&L, trade count
+  GET  /tokens          → live pump.fun token feed
+  GET  /positions       → open positions
+  GET  /logs            → activity log
+  POST /bot/toggle      → pause or resume the bot
+  POST /snipe           → manually snipe a token by address
+  POST /wallets/watch   → add a wallet to copy trade
+  DELETE /wallets/{addr}→ stop watching a wallet
+
+Run with:
+  uvicorn api.server:app --reload --port 8000
+"""
+
+import asyncio
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from bot import state
+from bot.scanner import run_scanner
+from bot.trader  import run_trader
+from bot.copier  import run_copier
+from bot.sniper  import execute_snipe
+
+
+# ── Startup: launch bot tasks in background ────────────────
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Start background tasks when the server boots."""
+    state.log("INFO", "Server starting up...")
+
+    # Start scanner, trader, and copier as background tasks
+    asyncio.create_task(run_scanner(snipe_callback=execute_snipe))
+    asyncio.create_task(run_trader())
+    asyncio.create_task(run_copier(snipe_callback=execute_snipe))
+
+    state.log("INFO", "All bot tasks running ✅")
+    yield
+    state.log("INFO", "Server shutting down.")
+
+
+# ── App setup ──────────────────────────────────────────────
+app = FastAPI(title="Maineiac Snipe API", lifespan=lifespan)
+
+# Allow the React dashboard (running on port 5173) to call this API
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ── Request/Response models ────────────────────────────────
+class SnipeRequest(BaseModel):
+    address: str
+    symbol: str = "MANUAL"
+    name: str = "Manual Snipe"
+    amount_sol: float | None = None
+
+class WalletRequest(BaseModel):
+    address: str
+
+class BotToggle(BaseModel):
+    active: bool
+
+
+# ── Endpoints ──────────────────────────────────────────────
+
+@app.get("/status")
+def get_status():
+    """Overall bot status and performance stats."""
+    return state.get_status()
+
+
+@app.get("/tokens")
+def get_tokens():
+    """Live token feed from pump.fun scanner."""
+    return state.get_tokens()
+
+
+@app.get("/positions")
+def get_positions():
+    """All open trading positions."""
+    return state.get_positions()
+
+
+@app.get("/logs")
+def get_logs():
+    """Recent activity log entries."""
+    return state.get_logs()
+
+
+@app.post("/bot/toggle")
+def toggle_bot(body: BotToggle):
+    """Pause or resume the bot."""
+    state.set_active(body.active)
+    return {"active": body.active}
+
+
+@app.post("/snipe")
+async def manual_snipe(body: SnipeRequest):
+    """Manually trigger a snipe for a specific token address."""
+    token = {
+        "address": body.address,
+        "symbol":  body.symbol,
+        "name":    body.name,
+        "score":   100,  # manual snipe = user override, skip score check
+    }
+    position = await execute_snipe(token, amount_sol=body.amount_sol)
+    if position:
+        return {"success": True, "position": position}
+    raise HTTPException(status_code=400, detail="Snipe failed — check logs")
+
+
+@app.post("/wallets/watch")
+def add_watched_wallet(body: WalletRequest):
+    """Add a wallet address to copy trade."""
+    state.watch_wallet(body.address)
+    return {"watching": state.get_watched_wallets()}
+
+
+@app.delete("/wallets/{address}")
+def remove_watched_wallet(address: str):
+    """Stop watching a wallet."""
+    state.unwatch_wallet(address)
+    return {"watching": state.get_watched_wallets()}
+
+
+@app.get("/wallets")
+def get_wallets():
+    """List all currently watched wallets."""
+    return {"wallets": state.get_watched_wallets()}
+
+
+@app.post("/positions/{address}/close")
+async def close_position(address: str):
+    """Manually close an open position."""
+    from bot.trader import sell_position
+    positions = {p["address"]: p for p in state.get_positions()}
+    if address not in positions:
+        raise HTTPException(status_code=404, detail="Position not found")
+    await sell_position(positions[address], reason="MANUAL")
+    return {"success": True}
+
+
+# ── Health check ───────────────────────────────────────────
+@app.get("/")
+def root():
+    return {"status": "ok", "bot": "Maineiac Snipe"}
