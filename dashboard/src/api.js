@@ -41,14 +41,21 @@ async function del(path) {
 }
 
 export const api = {
+  // ── Core data (polled every 3s) ─────────────────────────
   getStatus:       () => get('/status'),
   getTokens:       () => get('/tokens'),
   getPositions:    () => get('/positions'),
   getLogs:         () => get('/logs'),
+  getWallets:      () => get('/wallets'),
+
+  // ── Analytics ───────────────────────────────────────────
+  getAnalytics:    () => get('/analytics'),
+  getTrades:       (limit = 50) => get(`/trades?limit=${limit}`),
+
+  // ── Actions ─────────────────────────────────────────────
   toggleBot:       (active) => post('/bot/toggle', { active }),
   manualSnipe:     (address, symbol, amount_sol) => post('/snipe', { address, symbol, amount_sol }),
   closePosition:   (address) => post(`/positions/${address}/close`),
   watchWallet:     (address) => post('/wallets/watch', { address }),
   unwatchWallet:   (address) => del(`/wallets/${address}`),
-  getWallets:      () => get('/wallets'),
 }

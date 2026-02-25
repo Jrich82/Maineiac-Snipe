@@ -26,6 +26,7 @@ dist/
 Thumbs.db
 
 # Database
+data/
 *.db
 *.sqlite3
 

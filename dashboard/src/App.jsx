@@ -345,11 +345,13 @@ export default function App() {
   const [connected, setConnected] = useState(true)
   const [filter, setFilter]     = useState({ minScore: 0, lpOnly: false, noTax: false })
 
-  // ── Poll the API every 2 seconds ──────────────────────────
+  const [analytics, setAnalytics] = useState(null)
+
+  // ── Poll the API every 3 seconds (auto-refresh) ──────────
   const fetchAll = useCallback(async () => {
-    const [s, t, p, l, w] = await Promise.all([
+    const [s, t, p, l, w, a] = await Promise.all([
       api.getStatus(), api.getTokens(), api.getPositions(),
-      api.getLogs(),   api.getWallets(),
+      api.getLogs(),   api.getWallets(), api.getAnalytics(),
     ])
     setConnected(s !== null)
     if (s) setStatus(s)
@@ -357,11 +359,12 @@ export default function App() {
     if (p) setPositions(p)
     if (l) setLogs(l)
     if (w) setWallets(w.wallets || [])
+    if (a) setAnalytics(a)
   }, [])
 
   useEffect(() => {
     fetchAll()
-    const id = setInterval(fetchAll, 2000)
+    const id = setInterval(fetchAll, 3000)  // 3 second auto-refresh
     return () => clearInterval(id)
   }, [fetchAll])
 
@@ -408,8 +411,8 @@ export default function App() {
   const isActive = status?.active ?? false
 
   // ── Scanline effect ───────────────────────────────────────
-  const TABS = ['scanner', 'positions', 'copy', 'log']
-  const TAB_LABELS = { scanner: '⚡ Scanner', positions: `📊 Positions (${positions.length})`, copy: '👁 Copy Trade', log: '📋 Log' }
+  const TABS = ['scanner', 'positions', 'analytics', 'copy', 'log']
+  const TAB_LABELS = { scanner: '⚡ Scanner', positions: `📊 Positions (${positions.length})`, analytics: '📈 Analytics', copy: '👁 Copy Trade', log: '📋 Log' }
 
   return (
     <div style={S.app}>
@@ -587,6 +590,103 @@ export default function App() {
             ) : positions.map(p => (
               <PositionCard key={p.address} pos={p} onClose={handleClose} />
             ))}
+          </div>
+        )}
+
+        {/* ── ANALYTICS TAB ──────────────────────────── */}
+        {tab === 'analytics' && (
+          <div style={{ flex: 1, overflow: 'auto', padding: 20 }}>
+            {!analytics ? (
+              <div style={{ padding: 40, textAlign: 'center', color: C.muted }}>
+                <div style={{ fontSize: 32, marginBottom: 10 }}>📊</div>
+                <div style={{ fontSize: 13 }}>Loading analytics...</div>
+              </div>
+            ) : (
+              <>
+                {/* Stats grid */}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12, marginBottom: 20 }}>
+                  {[
+                    { label: 'Total Trades', value: analytics.total_trades, color: C.text },
+                    { label: 'Win Rate', value: `${analytics.win_rate}%`, color: analytics.win_rate >= 50 ? C.green : C.red },
+                    { label: 'Total PnL', value: `${analytics.total_pnl_sol >= 0 ? '+' : ''}${analytics.total_pnl_sol} SOL`, color: analytics.total_pnl_sol >= 0 ? C.green : C.red },
+                    { label: 'Avg Profit', value: `${analytics.avg_profit_sol >= 0 ? '+' : ''}${analytics.avg_profit_sol} SOL`, color: analytics.avg_profit_sol >= 0 ? C.green : C.red },
+                  ].map((s, i) => (
+                    <div key={i} style={{ background: '#0f1825', padding: 16, borderRadius: 6, border: '1px solid #1a2a3a' }}>
+                      <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 6 }}>{s.label}</div>
+                      <div style={{ fontSize: 22, fontWeight: 700, color: s.color, fontFamily: "'Bebas Neue', sans-serif", letterSpacing: 1 }}>{s.value}</div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Win/Loss bar */}
+                <div style={{ display: 'flex', gap: 12, marginBottom: 20 }}>
+                  <div style={{ flex: 1, background: '#0f1825', padding: 16, borderRadius: 6, border: '1px solid #1a2a3a' }}>
+                    <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 8 }}>Wins vs Losses</div>
+                    <div style={{ display: 'flex', gap: 4, height: 24, borderRadius: 3, overflow: 'hidden' }}>
+                      {analytics.total_trades > 0 ? (
+                        <>
+                          <div style={{ width: `${analytics.wins / analytics.total_trades * 100}%`, background: C.green, borderRadius: 2, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 10, fontWeight: 700 }}>
+                            {analytics.wins}W
+                          </div>
+                          <div style={{ width: `${analytics.losses / analytics.total_trades * 100}%`, background: C.red, borderRadius: 2, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 10, fontWeight: 700 }}>
+                            {analytics.losses}L
+                          </div>
+                        </>
+                      ) : (
+                        <div style={{ flex: 1, background: '#1a2a3a', borderRadius: 2, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 10, color: C.muted }}>No trades yet</div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Best/Worst trade */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 20 }}>
+                  <div style={{ background: '#0f1825', padding: 16, borderRadius: 6, border: '1px solid #1a3a2a' }}>
+                    <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 6 }}>🏆 Best Trade</div>
+                    {analytics.best_trade ? (
+                      <>
+                        <div style={{ fontSize: 16, fontWeight: 700, color: C.green }}>{analytics.best_trade.symbol}</div>
+                        <div style={{ fontSize: 12, color: C.green, marginTop: 4 }}>+{analytics.best_trade.pnl_pct}% (+{analytics.best_trade.pnl_sol} SOL)</div>
+                      </>
+                    ) : <div style={{ color: C.muted, fontSize: 11 }}>No trades yet</div>}
+                  </div>
+                  <div style={{ background: '#0f1825', padding: 16, borderRadius: 6, border: '1px solid #3a1a1a' }}>
+                    <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 6 }}>💀 Worst Trade</div>
+                    {analytics.worst_trade ? (
+                      <>
+                        <div style={{ fontSize: 16, fontWeight: 700, color: C.red }}>{analytics.worst_trade.symbol}</div>
+                        <div style={{ fontSize: 12, color: C.red, marginTop: 4 }}>{analytics.worst_trade.pnl_pct}% ({analytics.worst_trade.pnl_sol} SOL)</div>
+                      </>
+                    ) : <div style={{ color: C.muted, fontSize: 11 }}>No trades yet</div>}
+                  </div>
+                </div>
+
+                {/* PnL over time */}
+                {analytics.pnl_over_time && analytics.pnl_over_time.length > 0 && (
+                  <div style={{ background: '#0f1825', padding: 16, borderRadius: 6, border: '1px solid #1a2a3a' }}>
+                    <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 12 }}>PnL Over Time (Cumulative)</div>
+                    <div style={{ display: 'flex', alignItems: 'flex-end', gap: 2, height: 120 }}>
+                      {analytics.pnl_over_time.map((d, i) => {
+                        const maxAbs = Math.max(...analytics.pnl_over_time.map(x => Math.abs(x.cumulative_pnl)), 0.001)
+                        const height = Math.abs(d.cumulative_pnl) / maxAbs * 100
+                        const isPos = d.cumulative_pnl >= 0
+                        return (
+                          <div key={i} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-end', height: '100%' }} title={`${d.date}: ${d.cumulative_pnl} SOL`}>
+                            <div style={{
+                              width: '100%', maxWidth: 24, height: `${Math.max(height, 4)}%`,
+                              background: isPos ? C.green : C.red, borderRadius: 2, opacity: 0.8,
+                            }} />
+                            <div style={{ fontSize: 7, color: C.muted, marginTop: 4, transform: 'rotate(-45deg)', whiteSpace: 'nowrap' }}>
+                              {d.date.slice(5)}
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
           </div>
         )}
 

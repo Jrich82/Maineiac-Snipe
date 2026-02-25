@@ -1,0 +1,113 @@
+"""
+notifications.py — Telegram Notification System
+
+Sends real-time alerts to your Telegram chat when important things happen:
+  - New snipe executed (bought a token)
+  - Take profit or stop loss hit (sold a token)
+  - High-score token spotted (even if not auto-sniped)
+
+Setup:
+  1. Message @BotFather on Telegram and create a bot
+  2. Copy the bot token to TELEGRAM_BOT_TOKEN in your .env
+  3. Message your bot, then get your chat ID from https://api.telegram.org/bot<TOKEN>/getUpdates
+  4. Copy the chat ID to TELEGRAM_CHAT_ID in your .env
+"""
+
+import httpx
+from bot.config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+
+# Telegram Bot API base URL
+TELEGRAM_API = "https://api.telegram.org/bot{token}/sendMessage"
+
+
+async def send_telegram(message: str):
+    """
+    Send a message to your Telegram chat.
+    Silently fails if Telegram is not configured (no crash).
+    """
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return  # Telegram not set up — skip silently
+
+    url = TELEGRAM_API.format(token=TELEGRAM_BOT_TOKEN)
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": message,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            resp = await client.post(url, json=payload)
+            if resp.status_code != 200:
+                print(f"[TELEGRAM] ⚠️ Failed to send: {resp.status_code}")
+    except Exception as e:
+        # Don't crash the bot if Telegram is down
+        print(f"[TELEGRAM] ⚠️ Send error: {e}")
+
+
+# ── Pre-built notification templates ───────────────────────
+
+async def notify_snipe(position: dict):
+    """Alert when a new token is sniped (bought)."""
+    symbol = position.get("symbol", "???")
+    sol = position.get("amount_sol", 0)
+    score = position.get("score", 0)
+    address = position.get("address", "")
+
+    msg = (
+        f"⚡ <b>SNIPED: {symbol}</b>\n"
+        f"💰 Amount: {sol} SOL\n"
+        f"📊 Score: {score}/100\n"
+        f"📍 <code>{address}</code>\n"
+        f"🔗 <a href='https://solscan.io/token/{address}'>Solscan</a>"
+    )
+    await send_telegram(msg)
+
+
+async def notify_sell(position: dict, reason: str):
+    """Alert when a position is sold (TP, SL, or manual)."""
+    symbol = position.get("symbol", "???")
+    pnl_pct = position.get("pnl_pct", 0)
+    pnl_sol = position.get("amount_sol", 0) * (pnl_pct / 100)
+    won = pnl_pct > 0
+
+    # Pick emoji based on reason
+    reason_emoji = {"TP": "🎯", "SL": "🛑", "MANUAL": "👤"}.get(reason, "📤")
+    pnl_emoji = "🟢" if won else "🔴"
+
+    msg = (
+        f"{reason_emoji} <b>SOLD: {symbol}</b> ({reason})\n"
+        f"{pnl_emoji} PnL: {pnl_pct:+.1f}% ({pnl_sol:+.3f} SOL)\n"
+        f"{'✅ Win!' if won else '❌ Loss'}"
+    )
+    await send_telegram(msg)
+
+
+async def notify_high_score_token(token: dict):
+    """Alert when a very high-scoring token is spotted (score >= 85)."""
+    symbol = token.get("symbol", "???")
+    score = token.get("score", 0)
+    mc = token.get("market_cap", 0)
+    address = token.get("address", "")
+    reasons = token.get("score_reasons", [])
+
+    msg = (
+        f"🔥 <b>HIGH SCORE TOKEN: {symbol}</b>\n"
+        f"📊 Score: {score}/100\n"
+        f"💵 MC: ${mc:,.0f}\n"
+        f"📋 {', '.join(reasons[:4])}\n"
+        f"📍 <code>{address}</code>\n"
+        f"🔗 <a href='https://solscan.io/token/{address}'>Solscan</a>"
+    )
+    await send_telegram(msg)
+
+
+async def notify_bot_started():
+    """Alert when the bot starts up."""
+    await send_telegram("🚀 <b>Maineiac Snipe bot started!</b>\nScanning for tokens...")
+
+
+async def notify_bot_stopped():
+    """Alert when the bot shuts down."""
+    await send_telegram("⏹ <b>Maineiac Snipe bot stopped.</b>")

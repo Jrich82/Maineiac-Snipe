@@ -30,6 +30,8 @@ from bot.scanner import run_scanner
 from bot.trader  import run_trader
 from bot.copier  import run_copier
 from bot.sniper  import execute_snipe
+from bot.database import get_analytics, get_all_trades
+from bot.notifications import notify_bot_started, notify_bot_stopped
 
 
 # ── Startup: launch bot tasks in background ────────────────
@@ -44,7 +46,9 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(run_copier(snipe_callback=execute_snipe))
 
     state.log("INFO", "All bot tasks running ✅")
+    await notify_bot_started()
     yield
+    await notify_bot_stopped()
     state.log("INFO", "Server shutting down.")
 
 
@@ -151,6 +155,20 @@ async def close_position(address: str):
         raise HTTPException(status_code=404, detail="Position not found")
     await sell_position(positions[address], reason="MANUAL")
     return {"success": True}
+
+
+# ── Analytics ──────────────────────────────────────────────
+
+@app.get("/analytics")
+def get_analytics_endpoint():
+    """Trading analytics: win rate, avg profit, best/worst trade, PnL over time."""
+    return get_analytics()
+
+
+@app.get("/trades")
+def get_trades(limit: int = 100):
+    """Recent trade history (buys and sells)."""
+    return get_all_trades(limit=limit)
 
 
 # ── Health check ───────────────────────────────────────────

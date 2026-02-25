@@ -20,6 +20,7 @@ from datetime import datetime
 from bot.config import PUMP_WS_URL, AUTO_SNIPE, MIN_SCORE
 from bot.filters import score_token
 from bot import state  # shared state so the API can read live data
+from bot.notifications import notify_high_score_token
 
 async def run_scanner(snipe_callback=None):
     """
@@ -93,6 +94,10 @@ async def handle_token(msg: dict, ws, snipe_callback):
 
     # Add to live feed for dashboard
     state.add_token(token)
+
+    # Notify on high-score tokens (even if not auto-sniped)
+    if score >= 85:
+        await notify_high_score_token(token)
 
     # Auto-snipe if enabled and score is high enough
     if AUTO_SNIPE and score >= MIN_SCORE and snipe_callback:

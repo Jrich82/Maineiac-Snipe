@@ -17,14 +17,19 @@
 | Config System | bot/config.py | All settings loaded from your .env file |
 | Shared State | bot/state.py | Live data store all modules share |
 
-### ⏳ NOT YET BUILT (Next Steps)
+| SQLite Persistence | bot/database.py | Saves trades, positions, wallets to disk — survives restarts |
+| Telegram Alerts | bot/notifications.py | Real-time notifications for snipes, sells, high-score tokens |
+| Analytics Dashboard | dashboard + API | Win rate, avg profit, best/worst trade, PnL over time |
+| Improved Filters v2 | bot/filters.py | Top holder concentration, token age, deployer history checks |
+
+### ⏳ NOT YET BUILT (Future Ideas)
 | Feature | What's needed |
 |---|---|
-| Dashboard wired to live data | Connect React UI to the API server |
-| Devnet testing mode | Switch to fake SOL for safe testing |
-| Wallet PnL tracker | Historical trade performance stats |
-| Price alerts | Notify you when a token moves |
+| Twitter mode | Auto-snipe tokens mentioned by selected Twitter accounts |
+| AFK mode | Full automation with custom rule sets |
+| Multi-chain | Support EVM chains alongside Solana |
 | Multi-wallet snipe | Spread buys across wallets |
+| Partial sells | Sell 50% at 2x, let rest ride |
 
 ---
 
@@ -135,24 +140,30 @@ Don't snipe until this many wallets hold the token.
 Every new token gets a score from 0 to 100.
 The bot only snipes tokens above your MIN_SCORE.
 
-### How points are assigned:
+### How points are assigned (v2 — improved):
 | Signal | Points | Why it matters |
 |---|---|---|
-| LP Locked | +35 | Can't pull liquidity and run |
-| 0% buy tax | +20 | Not a honeypot |
-| 0% sell tax | +20 | You can actually sell |
-| Enough holders | +15 | Not one person pumping it |
+| LP Locked | +30 | Can't pull liquidity and run |
+| 0% buy tax | +15 | Not a honeypot |
+| 0% sell tax | +15 | You can actually sell |
+| Enough holders | +10 | Not one person pumping it |
 | Good market cap | +10 | Not already pumped |
+| Token age >10min | +10 | Survived initial dump window |
+| Top holder <20% | +10 | No single whale can crash it |
+| Clean deployer | +5 | No rug history |
 | High taxes (>5%) | -25 | Classic rugpull sign |
 | Extreme taxes (>10%) | -30 | Almost certainly a honeypot |
 | No holders yet | -10 | Brand new, higher risk |
+| Very new (<5min) | -15 | Too early, high risk |
+| Top holder >50% | -20 | Whale can dump and crash price |
+| Sketchy deployer | -15 | Has rugged before |
 
 ### Example:
-A token with LP locked + 0% taxes + 50 holders + $20K MC would score:
-35 + 20 + 20 + 15 + 10 = **100/100** ✅ — bot would snipe this
+A token with LP locked + 0% taxes + 50 holders + $20K MC + 15min old + top holder 10% would score:
+30 + 15 + 15 + 10 + 10 + 10 + 10 = **100/100** ✅ — bot would snipe this
 
-A token with no LP lock + 8% sell tax would score:
-0 + 20 + 0 + 15 + 10 - 25 = **20/100** ❌ — bot skips this
+A token with no LP lock + 8% sell tax + 2min old would score:
+0 + 15 + 0 + 10 + 10 - 15 - 25 = **0/100** ❌ — bot skips this
 
 ---
 
@@ -269,21 +280,72 @@ Your bot wallet is out of SOL. Send more to it from your main wallet.
 
 ---
 
-## PART 8 — WHAT WE BUILD NEXT
+## PART 8 — TELEGRAM NOTIFICATIONS
+
+Get real-time alerts on your phone when the bot snipes, sells, or spots a high-score token.
+
+### Step 1: Create a Telegram Bot
+1. Open Telegram and search for **@BotFather**
+2. Send `/newbot` and follow the prompts
+3. BotFather will give you a **token** like `123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11`
+4. Copy that token
+
+### Step 2: Get Your Chat ID
+1. Send any message to your new bot (like "hello")
+2. Open this URL in your browser (replace YOUR_TOKEN):
+   `https://api.telegram.org/botYOUR_TOKEN/getUpdates`
+3. Look for `"chat":{"id":12345678}` — that number is your chat ID
+
+### Step 3: Add to Your .env
+```
+TELEGRAM_BOT_TOKEN=123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11
+TELEGRAM_CHAT_ID=12345678
+```
+
+### What You'll Get Notified About
+- ⚡ New snipes (token bought)
+- 🎯 Take profit hits
+- 🛑 Stop loss hits
+- 🔥 High-score tokens spotted (score ≥ 85)
+- 🚀 Bot started / ⏹ Bot stopped
+
+If you leave TELEGRAM_BOT_TOKEN blank, notifications are just silently skipped — no errors.
+
+---
+
+## PART 9 — PERSISTENCE (DATA SAVES)
+
+Your positions, trade history, and watched wallets now survive bot restarts!
+
+### How It Works
+- Everything is saved to a SQLite database at `data/maineiac.db`
+- When you start the bot, it automatically loads your open positions and watched wallets
+- Every buy/sell is recorded to trade history for analytics
+- You don't need to do anything — it's automatic
+
+### What's Saved
+- **Open positions** — restored on restart so the trader can keep watching them
+- **Trade history** — every buy and sell with PnL, used for analytics
+- **Watched wallets** — your copy-trade wallets persist across restarts
+
+### Analytics Dashboard
+The new Analytics tab shows:
+- Win rate (% of profitable trades)
+- Average profit per trade
+- Best and worst trade
+- PnL over time (cumulative chart)
+- Total trades and total PnL
+
+---
+
+## PART 10 — WHAT WE BUILD NEXT
 
 Here's the roadmap for what's coming:
 
-1. **Wire dashboard to live data** — connect the React UI to your running bot
-   so you see real tokens, real positions, real logs instead of demo data
-
-2. **Devnet test mode** — practice with fake SOL so you can verify
-   everything works before risking real money
-
-3. **Historical PnL tracker** — see your win rate, best trades, total profit
-   saved to a local database
-
-4. **Price alerts** — get notified when a position moves significantly
-
-5. **Partial sells** — take 50% profit at 2x, let the rest ride
+1. **Twitter mode** — auto-snipe tokens mentioned by selected Twitter accounts (like Bloom bot)
+2. **AFK mode** — full automation with custom rule sets for different market conditions
+3. **Partial sells** — take 50% profit at 2x, let the rest ride
+4. **Multi-chain** — support EVM chains (Ethereum, Base, etc.)
+5. **Multi-wallet** — spread buys across multiple wallets for larger positions
 
 Just say the word and we'll tackle any of these next!

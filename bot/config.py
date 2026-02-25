@@ -37,5 +37,9 @@ PUMP_WS_URL = "wss://pumpportal.fun/api/data"
 JUPITER_QUOTE_URL = "https://api.jup.ag/swap/v1/quote"
 JUPITER_SWAP_URL  = "https://api.jup.ag/swap/v1/swap"
 
+# Telegram notifications (optional — leave blank to disable)
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID   = os.getenv("TELEGRAM_CHAT_ID", "")
+
 # SOL mint address (always the same)
 SOL_MINT = "So11111111111111111111111111111111111111112"

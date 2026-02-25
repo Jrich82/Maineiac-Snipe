@@ -28,6 +28,7 @@ from bot.config import (
 )
 from bot.filters import is_honeypot
 from bot import state
+from bot.notifications import notify_snipe
 
 # Tracks tokens we've already sniped this session (avoid double-buying)
 _sniped = set()
@@ -77,6 +78,7 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
         }
         _sniped.add(address)
         state.add_position(position)
+        await notify_snipe(position)  # Send Telegram alert
         return position
 
     state.log("SNIPE", f"Attempting to snipe {symbol} — {buy_sol} SOL")
@@ -147,6 +149,7 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
         _sniped.add(address)
         state.add_position(position)
         state.log("BUY", f"{symbol} — {buy_sol} SOL | tx: {tx_sig[:16]}...")
+        await notify_snipe(position)  # Send Telegram alert
 
         return position
 

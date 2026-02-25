@@ -15,6 +15,8 @@ from bot.config import (
     JUPITER_QUOTE_URL
 )
 from bot import state
+from bot.notifications import notify_sell
+from bot.database import save_trade
 
 # How often to check prices (seconds)
 CHECK_INTERVAL = 10
@@ -195,5 +197,21 @@ async def sell_position(position: dict, reason: str = "MANUAL", pct: float = 100
 
     finally:
         # Always remove position and record trade regardless of tx success
+        # Save sell trade to history database
+        save_trade(
+            token_address=address,
+            symbol=symbol,
+            name=position.get("name", ""),
+            side="SELL",
+            amount_sol=position.get("amount_sol", 0),
+            tokens_amount=position.get("tokens_out", 0),
+            price=position.get("current_price", 0),
+            tx_sig="",
+            score=position.get("score", 0),
+            reason=reason,
+            pnl_sol=pnl_sol,
+            pnl_pct=pnl,
+        )
         state.remove_position(address)
         state.record_trade(won=won, pnl_sol=pnl_sol)
+        await notify_sell(position, reason)  # Send Telegram alert
