@@ -219,9 +219,9 @@ python -m unittest tests.test_alpha_source -v
 
 ---
 
-## Continuous Learning (v1)
+## Continuous Learning (v2)
 
-The bot records **entry features** (source, scores, MC, holders, taxes, LP lock, size, paper/live) when a position opens, and **outcomes** (PnL, hold time, exit reason) when it closes. A lightweight learner (ot/learner.py) aggregates win rate / expectancy by source and score bucket.
+The bot records **entry features** (source, scores, MC, liquidity, holders, taxes, LP lock, size, hour_utc, day_of_week, paper/live) when a position opens, and **outcomes** (PnL, hold time, exit reason) when it closes. A lightweight learner (`bot/learner.py`) aggregates win rate / expectancy by source, score bucket, hour, and day-of-week.
 
 ### What it changes
 - **Soft score boosts/penalties by source** (capped, default ±8 filter points) applied at scoring time in the scanner / alpha path
@@ -239,6 +239,8 @@ LEARNING_MIN_TRADES=10
 LEARNING_WINDOW=100
 LEARNING_WINDOW_DAYS=30
 LEARNING_MAX_SOFT_ADJUST=8
+LEARNING_AUTO_APPLY_THRESHOLDS=false
+LEARNING_AUTO_APPLY_CAP=5
 `
 
 ### API

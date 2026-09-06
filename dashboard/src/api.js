@@ -51,6 +51,8 @@ export const api = {
   // ── Analytics ───────────────────────────────────────────
   getAnalytics:    () => get('/analytics'),
   getTrades:       (limit = 50) => get(`/trades?limit=${limit}`),
+  getLearning:     () => get('/learning'),
+  refreshLearning: () => post('/learning/refresh'),
 
   // ── Actions ─────────────────────────────────────────────
   toggleBot:       (active) => post('/bot/toggle', { active }),

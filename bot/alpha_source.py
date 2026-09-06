@@ -1,4 +1,4 @@
-﻿"""
+"""
 alpha_source.py — Maineiac Alpha signal poller
 
 Polls maineiac-alpha REST (default http://127.0.0.1:3005) for Solana token
@@ -401,7 +401,12 @@ def alpha_item_to_token(item: dict, mint: str | None = None) -> dict | None:
     extract offline via extract_mint (pairs alone do not count).
     """
     alpha_score = float(item.get("score") or 0)
-    if alpha_score < ALPHA_MIN_SCORE:
+    try:
+        from bot.learner import get_effective_alpha_min_score
+        alpha_gate = get_effective_alpha_min_score(ALPHA_MIN_SCORE)
+    except Exception:
+        alpha_gate = ALPHA_MIN_SCORE
+    if alpha_score < alpha_gate:
         return None
 
     chain = (item.get("chain") or "").lower()
@@ -457,7 +462,12 @@ def _unwrap_items(payload: Any) -> list[dict]:
 def _skip_reason_for_item(item: dict) -> str:
     """Classify why an item would not become a candidate (offline, no resolve)."""
     alpha_score = float(item.get("score") or 0)
-    if alpha_score < ALPHA_MIN_SCORE:
+    try:
+        from bot.learner import get_effective_alpha_min_score
+        alpha_gate = get_effective_alpha_min_score(ALPHA_MIN_SCORE)
+    except Exception:
+        alpha_gate = ALPHA_MIN_SCORE
+    if alpha_score < alpha_gate:
         return "low_score"
 
     chain = (item.get("chain") or "").lower()
@@ -524,9 +534,15 @@ async def process_alpha_items(
     }
     seen_mints: set[str] = set()
 
+    try:
+        from bot.learner import get_effective_alpha_min_score
+        alpha_gate = get_effective_alpha_min_score(ALPHA_MIN_SCORE)
+    except Exception:
+        alpha_gate = ALPHA_MIN_SCORE
+
     for item in items:
         alpha_score = float(item.get("score") or 0)
-        if alpha_score < ALPHA_MIN_SCORE:
+        if alpha_score < alpha_gate:
             stats["skipped"] += 1
             stats["skipped_low_score"] += 1
             continue
@@ -602,7 +618,12 @@ async def process_alpha_items(
         token["score_reasons"] = reasons
         stats["scored"] += 1
 
-        flag = "🔥" if score >= 80 else "✅" if score >= MIN_SCORE else "❌"
+        try:
+            from bot.learner import get_effective_min_score
+            gate = get_effective_min_score(MIN_SCORE)
+        except Exception:
+            gate = MIN_SCORE
+        flag = "🔥" if score >= 80 else "✅" if score >= gate else "❌"
         print(
             f"[ALPHA] {flag} {token['symbol']} | Score: {score} | "
             f"alpha={token['alpha_score']:.1f} | {mint_addr[:8]}..."
@@ -613,7 +634,7 @@ async def process_alpha_items(
         if score >= 85:
             await notify_high_score_token(token)
 
-        if AUTO_SNIPE and score >= MIN_SCORE and snipe_callback:
+        if AUTO_SNIPE and score >= gate and snipe_callback:
             if not state.is_active():
                 print(f"[ALPHA] ⏸ Bot paused — skipping auto-snipe of {token['symbol']}")
                 continue

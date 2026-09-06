@@ -1,4 +1,4 @@
-﻿import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { api } from './api.js'
 
 // ─── THEME CONSTANTS ──────────────────────────────────────
@@ -334,6 +334,170 @@ function ConnectionBanner({ connected }) {
   )
 }
 
+
+// ─── LEARNING PANEL ───────────────────────────────────────
+function LearningPanel({ learning, onRefresh }) {
+  if (!learning) {
+    return (
+      <div style={{ padding: 40, textAlign: 'center', color: C.muted }}>
+        <div style={{ fontSize: 32, marginBottom: 10 }}>🧠</div>
+        <div style={{ fontSize: 13 }}>Loading learning stats...</div>
+      </div>
+    )
+  }
+  if (learning.ok === false && learning.error) {
+    return (
+      <div style={{ padding: 40, textAlign: 'center', color: C.red }}>
+        Learning error: {learning.error}
+      </div>
+    )
+  }
+
+  const overall = learning.overall || {}
+  const perSource = learning.per_source || {}
+  const adjs = learning.source_adjustments || {}
+  const rec = learning.recommendations || {}
+  const eff = learning.effective_thresholds || {}
+  const curve = learning.equity_curve || []
+  const maxEq = Math.max(...curve.map(p => Math.abs(p.equity_sol)), 0.001)
+  const startEq = curve.length ? (curve[0].equity_sol - (learning.overall?.total_pnl_sol || 0)) : null
+
+  return (
+    <div style={{ flex: 1, overflow: 'auto', padding: 20 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+        <div>
+          <div style={{ fontSize: 11, color: C.muted, textTransform: 'uppercase', letterSpacing: 2 }}>Learning Loop v2</div>
+          <div style={{ fontSize: 13, color: C.text, marginTop: 4 }}>
+            {learning.enabled === false ? 'Disabled' : (learning.cold_start ? 'Cold start' : 'Active')}
+            {' · '}sample {learning.sample_size ?? 0}/{learning.min_trades ?? '—'}
+            {learning.updated_at ? ` · updated ${learning.updated_at.slice(0, 19)}` : ''}
+          </div>
+        </div>
+        <button style={S.btn('green')} onClick={onRefresh}>↻ Refresh</button>
+      </div>
+
+      {/* Overall + effective */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12, marginBottom: 16 }}>
+        {[
+          { label: 'Win Rate', value: `${overall.win_rate ?? 0}%`, color: (overall.win_rate ?? 0) >= 50 ? C.green : C.red },
+          { label: 'Expectancy', value: `${(overall.expectancy_sol ?? 0) >= 0 ? '+' : ''}${overall.expectancy_sol ?? 0} SOL`, color: (overall.expectancy_sol ?? 0) >= 0 ? C.green : C.red },
+          { label: 'Eff. MIN_SCORE', value: eff.min_score ?? '—', sub: `cfg ${eff.config_min_score ?? '—'} · auto ${eff.auto_apply ? 'ON' : 'OFF'}`, color: C.amber },
+          { label: 'Eff. ALPHA_MIN', value: eff.alpha_min_score ?? '—', sub: `cfg ${eff.config_alpha_min_score ?? '—'} · cap ±${eff.auto_apply_cap ?? 5}`, color: C.purple },
+        ].map((s, i) => (
+          <div key={i} style={{ background: '#0f1825', padding: 14, borderRadius: 6, border: '1px solid #1a2a3a' }}>
+            <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 6 }}>{s.label}</div>
+            <div style={{ fontSize: 20, fontWeight: 700, color: s.color, fontFamily: "'Bebas Neue', sans-serif" }}>{s.value}</div>
+            {s.sub && <div style={{ fontSize: 10, color: C.muted, marginTop: 4 }}>{s.sub}</div>}
+          </div>
+        ))}
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 16 }}>
+        {/* Source stats + soft weights */}
+        <div style={{ background: '#0f1825', padding: 14, borderRadius: 6, border: '1px solid #1a2a3a' }}>
+          <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 10 }}>Source Stats · Soft Weights</div>
+          {Object.keys(perSource).length === 0 ? (
+            <div style={{ color: C.muted, fontSize: 11 }}>No closed trades in window yet.</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {Object.entries(perSource).map(([src, st]) => {
+                const adj = adjs[src] ?? 0
+                return (
+                  <div key={src} style={{ display: 'grid', gridTemplateColumns: '70px 1fr 60px 50px', gap: 8, alignItems: 'center', fontSize: 11 }}>
+                    <span style={{ ...S.tag(src === 'alpha' ? C.purple : src === 'pump' ? C.green : C.blue), textAlign: 'center' }}>{src}</span>
+                    <span style={{ color: C.text }}>{st.trades}t · WR {st.win_rate}% · exp {st.expectancy_sol >= 0 ? '+' : ''}{st.expectancy_sol}</span>
+                    <span style={{ color: adj > 0 ? C.green : adj < 0 ? C.red : C.muted, fontWeight: 700, textAlign: 'right' }}>{adj > 0 ? '+' : ''}{adj}</span>
+                    <span style={{ color: C.muted, fontSize: 9 }}>pts</span>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Recommendations */}
+        <div style={{ background: '#0f1825', padding: 14, borderRadius: 6, border: '1px solid #1a2a3a' }}>
+          <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 10 }}>Recommendations (never rewrite .env)</div>
+          <div style={{ fontSize: 13, color: C.amber, marginBottom: 8 }}>
+            MIN_SCORE → <b>{rec.min_score ?? '—'}</b>
+            <span style={{ color: C.muted }}> · </span>
+            ALPHA_MIN → <b style={{ color: C.purple }}>{rec.alpha_min_score ?? '—'}</b>
+          </div>
+          <ul style={{ margin: 0, paddingLeft: 16, color: C.text, fontSize: 11, lineHeight: 1.5 }}>
+            {(rec.notes || ['No notes yet.']).map((n, i) => (
+              <li key={i} style={{ marginBottom: 4 }}>{n}</li>
+            ))}
+          </ul>
+          <div style={{ marginTop: 10, fontSize: 9, color: C.muted }}>{learning.disclaimer || 'Not financial advice.'}</div>
+        </div>
+      </div>
+
+      {/* Equity curve */}
+      <div style={{ background: '#0f1825', padding: 14, borderRadius: 6, border: '1px solid #1a2a3a', marginBottom: 16 }}>
+        <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 10 }}>
+          Equity Curve (closed trades){startEq != null ? ` · start ~${Number(startEq).toFixed(2)} SOL` : ''}
+        </div>
+        {curve.length === 0 ? (
+          <div style={{ color: C.muted, fontSize: 11 }}>No equity points yet — close some paper trades.</div>
+        ) : (
+          <div style={{ display: 'flex', alignItems: 'flex-end', gap: 2, height: 140 }}>
+            {curve.map((pt, i) => {
+              const h = Math.abs(pt.equity_sol) / maxEq * 100
+              const up = pt.equity_sol >= 0
+              return (
+                <div
+                  key={i}
+                  title={`${pt.t}: ${pt.equity_sol} SOL`}
+                  style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', height: '100%', alignItems: 'center' }}
+                >
+                  <div style={{
+                    width: '100%', maxWidth: 18, height: `${Math.max(h, 3)}%`,
+                    background: up ? C.cyan : C.red, borderRadius: 2,
+                    boxShadow: up ? `0 0 6px ${C.cyan}44` : 'none',
+                  }} />
+                </div>
+              )
+            })}
+          </div>
+        )}
+        {curve.length > 0 && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8, fontSize: 10, color: C.muted }}>
+            <span>{curve[0].t?.slice(0, 16)}</span>
+            <span style={{ color: curve[curve.length - 1].equity_sol >= 0 ? C.green : C.red, fontWeight: 700 }}>
+              {curve[curve.length - 1].equity_sol} SOL
+            </span>
+            <span>{curve[curve.length - 1].t?.slice(0, 16)}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Hour / DOW slices */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+        <div style={{ background: '#0f1825', padding: 14, borderRadius: 6, border: '1px solid #1a2a3a' }}>
+          <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 8 }}>By Hour UTC</div>
+          {Object.entries(learning.per_hour || {}).map(([k, st]) => (
+            <div key={k} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, padding: '3px 0', borderBottom: '1px solid #111d28' }}>
+              <span style={{ color: C.cyan }}>{k}</span>
+              <span style={{ color: C.text }}>{st.trades}t · {st.win_rate}% · {st.expectancy_sol >= 0 ? '+' : ''}{st.expectancy_sol}</span>
+            </div>
+          ))}
+          {Object.keys(learning.per_hour || {}).length === 0 && <div style={{ color: C.muted, fontSize: 11 }}>—</div>}
+        </div>
+        <div style={{ background: '#0f1825', padding: 14, borderRadius: 6, border: '1px solid #1a2a3a' }}>
+          <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 8 }}>By Day of Week</div>
+          {Object.entries(learning.per_day_of_week || {}).map(([k, st]) => (
+            <div key={k} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, padding: '3px 0', borderBottom: '1px solid #111d28' }}>
+              <span style={{ color: C.amber }}>{k}</span>
+              <span style={{ color: C.text }}>{st.trades}t · {st.win_rate}% · {st.expectancy_sol >= 0 ? '+' : ''}{st.expectancy_sol}</span>
+            </div>
+          ))}
+          {Object.keys(learning.per_day_of_week || {}).length === 0 && <div style={{ color: C.muted, fontSize: 11 }}>—</div>}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // ─── MAIN APP ─────────────────────────────────────────────
 export default function App() {
   const [tab, setTab]           = useState('scanner')
@@ -347,12 +511,14 @@ export default function App() {
   const [filter, setFilter]     = useState({ minScore: 0, lpOnly: false, noTax: false })
 
   const [analytics, setAnalytics] = useState(null)
+  const [learning, setLearning] = useState(null)
 
   // ── Poll the API every 3 seconds (auto-refresh) ──────────
   const fetchAll = useCallback(async () => {
-    const [s, t, p, l, w, a] = await Promise.all([
+    const [s, t, p, l, w, a, learn] = await Promise.all([
       api.getStatus(), api.getTokens(), api.getPositions(),
       api.getLogs(),   api.getWallets(), api.getAnalytics(),
+      api.getLearning(),
     ])
     setConnected(s !== null)
     if (s) setStatus(s)
@@ -361,6 +527,7 @@ export default function App() {
     if (l) setLogs(l)
     if (w) setWallets(w.wallets || [])
     if (a) setAnalytics(a)
+    if (learn) setLearning(learn)
   }, [])
 
   useEffect(() => {
@@ -397,6 +564,12 @@ export default function App() {
     setTimeout(fetchAll, 300)
   }
 
+  const handleRefreshLearning = async () => {
+    const r = await api.refreshLearning()
+    if (r) setLearning(r)
+    else setTimeout(fetchAll, 300)
+  }
+
   // ── Derived stats ─────────────────────────────────────────
   const winRate = status
     ? (status.trades_today > 0 ? Math.round(status.wins / status.trades_today * 100) : 0)
@@ -415,8 +588,8 @@ export default function App() {
   const paperPnl = status?.paper_pnl_sol
 
   // ── Scanline effect ───────────────────────────────────────
-  const TABS = ['scanner', 'positions', 'analytics', 'copy', 'log']
-  const TAB_LABELS = { scanner: '⚡ Scanner', positions: `📊 Positions (${positions.length})`, analytics: '📈 Analytics', copy: '👁 Copy Trade', log: '📋 Log' }
+  const TABS = ['scanner', 'positions', 'analytics', 'learning', 'copy', 'log']
+  const TAB_LABELS = { scanner: '⚡ Scanner', positions: `📊 Positions (${positions.length})`, analytics: '📈 Analytics', learning: '🧠 Learning', copy: '👁 Copy Trade', log: '📋 Log' }
 
   return (
     <div style={S.app}>
@@ -718,6 +891,12 @@ export default function App() {
               </>
             )}
           </div>
+        )}
+
+
+        {/* ── LEARNING TAB ─────────────────────────────── */}
+        {tab === 'learning' && (
+          <LearningPanel learning={learning} onRefresh={handleRefreshLearning} />
         )}
 
         {/* ── COPY TRADE TAB ───────────────────────────── */}

@@ -1,4 +1,4 @@
-﻿"""
+"""
 Offline unit tests for continuous learning / history-based improvement.
 Uses a temporary SQLite DB — no network, no .env secrets.
 
@@ -27,6 +27,8 @@ os.environ["LEARNING_MIN_TRADES"] = "5"
 os.environ["LEARNING_WINDOW"] = "50"
 os.environ["LEARNING_WINDOW_DAYS"] = "30"
 os.environ["LEARNING_MAX_SOFT_ADJUST"] = "8"
+os.environ["LEARNING_AUTO_APPLY_THRESHOLDS"] = "false"
+os.environ["LEARNING_AUTO_APPLY_CAP"] = "5"
 
 
 class TestLearner(unittest.TestCase):
@@ -47,6 +49,11 @@ class TestLearner(unittest.TestCase):
         cfg.LEARNING_WINDOW = 50
         cfg.LEARNING_WINDOW_DAYS = 30
         cfg.LEARNING_MAX_SOFT_ADJUST = 8.0
+        cfg.LEARNING_AUTO_APPLY_THRESHOLDS = False
+        cfg.LEARNING_AUTO_APPLY_CAP = 5.0
+        cfg.MIN_SCORE = 65
+        cfg.ALPHA_MIN_SCORE = 2.0
+        cfg.PAPER_STARTING_SOL = 10.0
         db.init_db()
 
         # Fresh import of learner against patched DB
@@ -66,17 +73,21 @@ class TestLearner(unittest.TestCase):
         n: int = 1,
         alpha_score: float | None = None,
         hours_ago: float = 1.0,
+        hour_utc: int | None = None,
+        day_of_week: int | None = None,
+        liquidity: float = 0,
+        market_cap: float = 10000,
     ):
         for i in range(n):
             opened = (datetime.utcnow() - timedelta(hours=hours_ago + i)).isoformat()
             closed = (datetime.utcnow() - timedelta(hours=hours_ago / 2 + i * 0.1)).isoformat()
             fid = self.db.save_trade_features(
-                token_address=f"mint_{source}_{i}_{pnl_sol}",
+                token_address=f"mint_{source}_{i}_{pnl_sol}_{hours_ago}",
                 symbol=f"{source.upper()}{i}",
                 source=source,
                 filter_score=filter_score,
                 alpha_score=alpha_score,
-                market_cap=10000,
+                market_cap=market_cap,
                 holders=40,
                 buy_tax=0,
                 sell_tax=0,
@@ -84,10 +95,13 @@ class TestLearner(unittest.TestCase):
                 buy_size_sol=0.5,
                 mode="paper",
                 opened_at=opened,
+                hour_utc=hour_utc,
+                day_of_week=day_of_week,
+                liquidity=liquidity,
             )
             self.db.save_trade_outcome(
                 feature_id=fid,
-                token_address=f"mint_{source}_{i}_{pnl_sol}",
+                token_address=f"mint_{source}_{i}_{pnl_sol}_{hours_ago}",
                 symbol=f"{source.upper()}{i}",
                 pnl_sol=pnl_sol,
                 pnl_pct=pnl_sol / 0.5 * 100,
@@ -206,6 +220,131 @@ class TestLearner(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertFalse(result["enabled"])
         self.assertEqual(self.learner.apply_source_adjustment(65, "alpha"), 65)
+
+
+    def test_richer_feature_persistence(self):
+        """hour_utc / day_of_week / liquidity persist and appear in joined rows + slices."""
+        opened = datetime(2026, 9, 6, 15, 30, 0)  # Sunday=6 in weekday()? Sep 6 2026 is Sunday ? weekday 6
+        pos = {
+            "address": "RichMint001",
+            "symbol": "RICH",
+            "score": 77,
+            "filter_score": 70,
+            "source": "pump.fun",
+            "market_cap": 12000,
+            "holders": 55,
+            "buy_tax": 0,
+            "sell_tax": 0,
+            "lp_locked": True,
+            "amount_sol": 0.5,
+            "paper": True,
+            "liquidity": 42.5,
+            "curve_pct": 12.0,
+            "created_at": opened.isoformat(),
+        }
+        fid = self.learner.record_entry_from_position(pos)
+        self.assertIsNotNone(fid)
+        feat = self.db.find_open_feature("RichMint001")
+        self.assertIsNotNone(feat)
+        self.assertEqual(feat["hour_utc"], 15)
+        self.assertEqual(feat["day_of_week"], opened.weekday())
+        self.assertAlmostEqual(float(feat["liquidity"]), 42.5)
+        self.assertAlmostEqual(float(feat["curve_pct"]), 12.0)
+
+        self.db.save_trade_outcome(
+            feature_id=fid,
+            token_address="RichMint001",
+            symbol="RICH",
+            pnl_sol=0.1,
+            pnl_pct=20,
+            hold_seconds=100,
+            exit_reason="TP",
+            is_win=True,
+        )
+        # Seed enough for non-cold summary
+        self._seed_closed("alpha", 80, 0.2, n=5, hour_utc=10, day_of_week=1, liquidity=80)
+        summary = self.learner.get_learning_summary()
+        self.assertIn("per_hour", summary)
+        self.assertIn("per_day_of_week", summary)
+        self.assertIn("per_liquidity", summary)
+        joined = self.db.get_joined_closed_trades(limit=50)
+        rich = next(r for r in joined if r["token_address"] == "RichMint001")
+        self.assertEqual(rich["hour_utc"], 15)
+        self.assertAlmostEqual(float(rich["liquidity"]), 42.5)
+
+    def test_auto_apply_caps_never_exceed_cap(self):
+        """When auto-apply on, effective score stays within base +/- cap."""
+        self.cfg.LEARNING_AUTO_APPLY_THRESHOLDS = True
+        self.cfg.LEARNING_AUTO_APPLY_CAP = 5.0
+        self.cfg.MIN_SCORE = 65
+        self.cfg.ALPHA_MIN_SCORE = 2.0
+        # Reload learner constants
+        self.learner.LEARNING_AUTO_APPLY_THRESHOLDS = True
+        self.learner.LEARNING_AUTO_APPLY_CAP = 5.0
+        self.learner.MIN_SCORE = 65
+        self.learner.ALPHA_MIN_SCORE = 2.0
+        self.learner.LEARNING_MIN_TRADES = 5
+
+        # Enough sample; force extreme recommendations via direct weight upsert after update
+        self._seed_closed("alpha", 90, 0.3, n=6, alpha_score=6.0)
+        self._seed_closed("pump", 55, -0.2, n=6)
+        result = self.learner.update_from_history()
+        self.assertFalse(result["cold_start"])
+
+        # Manually set wild recommendations beyond cap
+        self.db.upsert_learned_weight("rec_min_score", 100.0)
+        self.db.upsert_learned_weight("rec_alpha_min_score", 50.0)
+        self.db.upsert_learned_weight("sample_size", 20.0)
+
+        eff_min = self.learner.get_effective_min_score()
+        eff_alpha = self.learner.get_effective_alpha_min_score()
+        self.assertEqual(eff_min, 70)  # 65 + 5
+        self.assertAlmostEqual(eff_alpha, 7.0)  # 2 + 5
+
+        # Downside cap
+        self.db.upsert_learned_weight("rec_min_score", 10.0)
+        self.db.upsert_learned_weight("rec_alpha_min_score", 0.0)
+        self.assertEqual(self.learner.get_effective_min_score(), 60)  # 65 - 5
+        self.assertAlmostEqual(self.learner.get_effective_alpha_min_score(), 0.0)  # 2 - 5 = -3? wait clamp to 2-5=-3
+        # alpha base 2, cap 5 ? lo = -3; target 0 ? 0
+        self.assertAlmostEqual(self.learner.get_effective_alpha_min_score(), 0.0)
+
+        # Disabled auto-apply returns config defaults
+        self.cfg.LEARNING_AUTO_APPLY_THRESHOLDS = False
+        self.learner.LEARNING_AUTO_APPLY_THRESHOLDS = False
+        self.assertEqual(self.learner.get_effective_min_score(), 65)
+        self.assertAlmostEqual(self.learner.get_effective_alpha_min_score(), 2.0)
+
+    def test_equity_curve_math(self):
+        """Equity starts at PAPER_STARTING_SOL and accumulates pnl chronologically."""
+        self.learner.PAPER_STARTING_SOL = 10.0
+        rows = [
+            {"closed_at": "2026-09-01T12:00:00", "pnl_sol": 0.5, "feature_id": 1},
+            {"closed_at": "2026-09-02T12:00:00", "pnl_sol": -0.2, "feature_id": 2},
+            {"closed_at": "2026-09-03T12:00:00", "pnl_sol": 0.1, "feature_id": 3},
+        ]
+        # Feed out of order to ensure sort
+        shuffled = [rows[1], rows[2], rows[0]]
+        curve = self.learner.build_equity_curve(shuffled, starting_equity=10.0)
+        self.assertEqual(len(curve), 3)
+        self.assertEqual(curve[0]["t"], "2026-09-01T12:00:00")
+        self.assertAlmostEqual(curve[0]["equity_sol"], 10.5)
+        self.assertAlmostEqual(curve[1]["equity_sol"], 10.3)
+        self.assertAlmostEqual(curve[2]["equity_sol"], 10.4)
+
+        # Empty ? []
+        self.assertEqual(self.learner.build_equity_curve([], starting_equity=10.0), [])
+
+        # Summary includes equity_curve after real closes
+        self._seed_closed("alpha", 80, 0.25, n=3, hours_ago=2)
+        self._seed_closed("pump", 70, -0.1, n=3, hours_ago=1)
+        summary = self.learner.get_learning_summary()
+        self.assertIn("equity_curve", summary)
+        self.assertGreaterEqual(len(summary["equity_curve"]), 6)
+        # Monotonic timestamps
+        ts = [p["t"] for p in summary["equity_curve"]]
+        self.assertEqual(ts, sorted(ts))
+
 
 
 if __name__ == "__main__":

@@ -1,14 +1,17 @@
-﻿"""
+"""
 learner.py — Continuous learning from closed trade history
 
-Interpretable v1 (no ML frameworks):
-  - Aggregates win rate / expectancy by source and score buckets
+Interpretable v2 (no ML frameworks):
+  - Aggregates win rate / expectancy by source, score buckets, hour_utc, day_of_week
   - Updates soft source score adjustments (boost/penalty in filter points)
   - Exposes recommendations for MIN_SCORE / ALPHA_MIN_SCORE
+  - Optional capped auto-apply of those thresholds at runtime (never rewrites .env)
+  - Equity curve from closed-trade PnL for the dashboard
   - Cold-start safe: fewer than LEARNING_MIN_TRADES → keep config defaults
 
 Soft adjustments are applied at scoring time (see apply_source_adjustment).
-They never rewrite .env — recommendations are API-only for human review.
+Threshold recommendations never rewrite .env; auto-apply only nudges runtime
+effective gates within LEARNING_AUTO_APPLY_CAP when enabled.
 """
 
 from __future__ import annotations
@@ -24,8 +27,11 @@ from bot.config import (
     LEARNING_WINDOW,
     LEARNING_WINDOW_DAYS,
     LEARNING_MAX_SOFT_ADJUST,
+    LEARNING_AUTO_APPLY_THRESHOLDS,
+    LEARNING_AUTO_APPLY_CAP,
     MIN_SCORE,
     ALPHA_MIN_SCORE,
+    PAPER_STARTING_SOL,
 )
 
 
@@ -112,6 +118,133 @@ def _score_bucket(score: float) -> str:
     return "85-100"
 
 
+
+
+def _hour_bucket(hour) -> str:
+    try:
+        h = int(hour)
+    except Exception:
+        return "unknown"
+    if h < 0 or h > 23:
+        return "unknown"
+    # 4-hour blocks for interpretable slices
+    start = (h // 4) * 4
+    return f"{start:02d}-{start + 3:02d}"
+
+
+def _dow_name(dow) -> str:
+    names = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    try:
+        i = int(dow)
+        if 0 <= i <= 6:
+            return names[i]
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _liquidity_bucket(liq: float, mc: float = 0) -> str:
+    """Prefer explicit liquidity; fall back to market_cap magnitude."""
+    try:
+        v = float(liq or 0)
+    except Exception:
+        v = 0.0
+    if v <= 0:
+        try:
+            v = float(mc or 0)
+        except Exception:
+            v = 0.0
+        if v <= 0:
+            return "unknown"
+        # treat MC as proxy buckets (USD)
+        if v < 5_000:
+            return "mc_<5k"
+        if v < 20_000:
+            return "mc_5k-20k"
+        if v < 50_000:
+            return "mc_20k-50k"
+        return "mc_50k+"
+    if v < 10:
+        return "liq_<10"
+    if v < 50:
+        return "liq_10-50"
+    if v < 200:
+        return "liq_50-200"
+    return "liq_200+"
+
+
+def build_equity_curve(
+    rows: list[dict],
+    starting_equity: float | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Cumulative equity series from closed trades (oldest → newest).
+    Each point: {t: closed_at ISO, equity_sol: float}.
+    """
+    start = float(PAPER_STARTING_SOL if starting_equity is None else starting_equity)
+    if not rows:
+        return []
+    ordered = sorted(
+        rows,
+        key=lambda r: (_parse_iso(r.get("closed_at")) or datetime.min, r.get("feature_id") or 0),
+    )
+    equity = start
+    points: list[dict[str, Any]] = []
+    for r in ordered:
+        equity += float(r.get("pnl_sol") or 0)
+        t = r.get("closed_at") or ""
+        points.append({"t": t, "equity_sol": round(equity, 6)})
+    return points
+
+
+def _clamp_toward(base: float, target: float, cap: float) -> float:
+    """Move base toward target but never more than +/- cap from base."""
+    cap = abs(float(cap))
+    lo, hi = float(base) - cap, float(base) + cap
+    return max(lo, min(hi, float(target)))
+
+
+def get_effective_min_score(base: int | float | None = None) -> int:
+    """
+    Runtime MIN_SCORE used for auto-snipe gating.
+    When LEARNING_AUTO_APPLY_THRESHOLDS is false (default), returns config/base MIN_SCORE.
+    When true, softly nudges toward the stored recommendation within +/- CAP.
+    Never rewrites .env.
+
+    Optional ``base`` lets callers pass their module-level MIN_SCORE (for tests).
+    """
+    from bot import config as cfg
+    b = int(cfg.MIN_SCORE if base is None else base)
+    if not cfg.LEARNING_ENABLED or not cfg.LEARNING_AUTO_APPLY_THRESHOLDS:
+        return b
+    try:
+        from bot import database as db
+        sample = float(db.get_learned_weight("sample_size", 0) or 0)
+        if sample < cfg.LEARNING_MIN_TRADES:
+            return b
+        rec = float(db.get_learned_weight("rec_min_score", b))
+        return int(round(_clamp_toward(b, rec, cfg.LEARNING_AUTO_APPLY_CAP)))
+    except Exception:
+        return b
+
+
+def get_effective_alpha_min_score(base: float | None = None) -> float:
+    """Runtime ALPHA_MIN_SCORE with optional capped auto-apply. Never rewrites .env."""
+    from bot import config as cfg
+    b = float(cfg.ALPHA_MIN_SCORE if base is None else base)
+    if not cfg.LEARNING_ENABLED or not cfg.LEARNING_AUTO_APPLY_THRESHOLDS:
+        return b
+    try:
+        from bot import database as db
+        sample = float(db.get_learned_weight("sample_size", 0) or 0)
+        if sample < cfg.LEARNING_MIN_TRADES:
+            return b
+        rec = float(db.get_learned_weight("rec_alpha_min_score", b))
+        return round(_clamp_toward(b, rec, cfg.LEARNING_AUTO_APPLY_CAP), 4)
+    except Exception:
+        return b
+
+
 def update_from_history() -> dict[str, Any]:
     """
     Recompute weights + recommendations from the rolling closed-trade window.
@@ -149,14 +282,31 @@ def _update_from_history_inner() -> dict[str, Any]:
 
     by_source: dict[str, list] = defaultdict(list)
     by_bucket: dict[str, list] = defaultdict(list)
+    by_hour: dict[str, list] = defaultdict(list)
+    by_dow: dict[str, list] = defaultdict(list)
+    by_liq: dict[str, list] = defaultdict(list)
     for r in rows:
         src = normalize_source(r.get("source"))
         by_source[src].append(r)
         by_bucket[_score_bucket(r.get("filter_score"))].append(r)
+        hour = r.get("hour_utc")
+        if hour is None:
+            opened = _parse_iso(r.get("opened_at"))
+            hour = opened.hour if opened else None
+        by_hour[_hour_bucket(hour)].append(r)
+        dow = r.get("day_of_week")
+        if dow is None:
+            opened = _parse_iso(r.get("opened_at"))
+            dow = opened.weekday() if opened else None
+        by_dow[_dow_name(dow)].append(r)
+        by_liq[_liquidity_bucket(r.get("liquidity"), r.get("market_cap"))].append(r)
 
     overall = _stats_for(rows)
     per_source = {s: _stats_for(rs) for s, rs in sorted(by_source.items())}
     per_bucket = {b: _stats_for(rs) for b, rs in sorted(by_bucket.items())}
+    per_hour = {h: _stats_for(rs) for h, rs in sorted(by_hour.items())}
+    per_day_of_week = {d: _stats_for(rs) for d, rs in sorted(by_dow.items())}
+    per_liquidity = {k: _stats_for(rs) for k, rs in sorted(by_liq.items())}
 
     # Soft source adjustments: relative to overall expectancy
     # Positive expectancy sources get a small boost; losers get a penalty.
@@ -203,6 +353,22 @@ def _update_from_history_inner() -> dict[str, Any]:
     )
     db.upsert_learned_weight("sample_size", float(sample), meta=now_meta)
 
+    equity_curve = build_equity_curve(rows)
+    effective = {
+        "min_score": get_effective_min_score(),
+        "alpha_min_score": get_effective_alpha_min_score(),
+        "auto_apply": bool(LEARNING_AUTO_APPLY_THRESHOLDS),
+        "auto_apply_cap": float(LEARNING_AUTO_APPLY_CAP),
+        "config_min_score": int(MIN_SCORE),
+        "config_alpha_min_score": float(ALPHA_MIN_SCORE),
+        "rewrites_env": False,
+    }
+    # Persist effective snapshot for transparency (still not .env)
+    db.upsert_learned_weight("effective_min_score", float(effective["min_score"]), meta=now_meta)
+    db.upsert_learned_weight(
+        "effective_alpha_min_score", float(effective["alpha_min_score"]), meta=now_meta
+    )
+
     return {
         "ok": True,
         "enabled": True,
@@ -214,8 +380,13 @@ def _update_from_history_inner() -> dict[str, Any]:
         "overall": overall,
         "per_source": per_source,
         "per_score_bucket": per_bucket,
+        "per_hour": per_hour,
+        "per_day_of_week": per_day_of_week,
+        "per_liquidity": per_liquidity,
         "source_adjustments": source_adjustments,
         "recommendations": recommendations,
+        "effective_thresholds": effective,
+        "equity_curve": equity_curve,
         "updated_at": datetime.utcnow().isoformat(),
     }
 
@@ -242,6 +413,8 @@ def _build_recommendations(
             "notes": notes,
             "applied_soft_adjustments": True,
             "rewrites_env": False,
+            "auto_apply_enabled": bool(LEARNING_AUTO_APPLY_THRESHOLDS),
+            "auto_apply_cap": float(LEARNING_AUTO_APPLY_CAP),
         }
 
     # Prefer the lowest bucket with non-negative expectancy and >= 3 trades
@@ -278,16 +451,25 @@ def _build_recommendations(
             rec_alpha = max(1.0, min(float(ALPHA_MIN_SCORE), float(ALPHA_MIN_SCORE)))
             notes.append("Alpha source healthy — keep / slightly ease ALPHA_MIN_SCORE.")
 
-    notes.append(
-        "Soft source boosts/penalties are applied at scoring time; "
-        "threshold recommendations are advisory only (not written to .env)."
-    )
+    if LEARNING_AUTO_APPLY_THRESHOLDS:
+        notes.append(
+            f"LEARNING_AUTO_APPLY_THRESHOLDS=true: runtime gates nudge toward "
+            f"recommendations within ±{LEARNING_AUTO_APPLY_CAP} (never rewrites .env)."
+        )
+    else:
+        notes.append(
+            "Soft source boosts/penalties are applied at scoring time; "
+            "threshold recommendations are advisory only (not written to .env). "
+            "Set LEARNING_AUTO_APPLY_THRESHOLDS=true to soft-nudge runtime gates."
+        )
     return {
         "min_score": rec_min,
         "alpha_min_score": rec_alpha,
         "notes": notes,
         "applied_soft_adjustments": True,
         "rewrites_env": False,
+        "auto_apply_enabled": bool(LEARNING_AUTO_APPLY_THRESHOLDS),
+        "auto_apply_cap": float(LEARNING_AUTO_APPLY_CAP),
     }
 
 
@@ -328,10 +510,22 @@ def get_learning_summary() -> dict[str, Any]:
         result["weights"] = {
             k: v["value"] for k, v in weights.items()
         }
+        result.setdefault("equity_curve", [])
+        result.setdefault("effective_thresholds", {
+            "min_score": get_effective_min_score(),
+            "alpha_min_score": get_effective_alpha_min_score(),
+            "auto_apply": bool(LEARNING_AUTO_APPLY_THRESHOLDS),
+            "auto_apply_cap": float(LEARNING_AUTO_APPLY_CAP),
+            "config_min_score": int(MIN_SCORE),
+            "config_alpha_min_score": float(ALPHA_MIN_SCORE),
+            "rewrites_env": False,
+        })
         result["disclaimer"] = (
             "Not financial advice. Learned weights need adequate sample size "
             "and can overfit noise. Soft adjustments are capped; "
-            "threshold recommendations never rewrite .env automatically."
+            "threshold recommendations never rewrite .env. "
+            "Optional LEARNING_AUTO_APPLY_THRESHOLDS only nudges runtime gates "
+            f"within ±{LEARNING_AUTO_APPLY_CAP}."
         )
         return result
     except Exception as e:
@@ -365,11 +559,35 @@ def record_entry_from_position(position: dict) -> int | None:
 
         mode = "paper" if position.get("paper", is_paper_mode()) else "live"
         alpha = position.get("alpha_score")
+        opened_at = position.get("created_at") or datetime.utcnow().isoformat()
+        # liquidity: prefer explicit fields already on token/position dicts
+        liq = (
+            position.get("liquidity")
+            if position.get("liquidity") is not None
+            else position.get("liquidity_usd")
+            if position.get("liquidity_usd") is not None
+            else position.get("vSolInBondingCurve")
+            if position.get("vSolInBondingCurve") is not None
+            else 0
+        )
+        hour_utc = position.get("hour_utc")
+        day_of_week = position.get("day_of_week")
+        if hour_utc is None or day_of_week is None:
+            opened = _parse_iso(opened_at) or datetime.utcnow()
+            if hour_utc is None:
+                hour_utc = int(opened.hour)
+            if day_of_week is None:
+                day_of_week = int(opened.weekday())
         return db.save_trade_features(
             token_address=position["address"],
             symbol=position.get("symbol", ""),
             source=normalize_source(position.get("source")),
-            filter_score=float(position.get("score") or position.get("filter_score") or 0),
+            filter_score=float(
+                position.get("filter_score")
+                if position.get("filter_score") is not None
+                else position.get("score")
+                or 0
+            ),
             alpha_score=None if alpha is None else float(alpha),
             market_cap=float(position.get("market_cap") or 0),
             holders=int(position.get("holders") or 0),
@@ -378,7 +596,11 @@ def record_entry_from_position(position: dict) -> int | None:
             lp_locked=bool(position.get("lp_locked")),
             buy_size_sol=float(position.get("amount_sol") or 0),
             mode=mode,
-            opened_at=position.get("created_at"),
+            opened_at=opened_at,
+            hour_utc=int(hour_utc) if hour_utc is not None else None,
+            day_of_week=int(day_of_week) if day_of_week is not None else None,
+            liquidity=float(liq or 0),
+            curve_pct=float(position.get("curve_pct") or 0),
         )
     except Exception:
         return None

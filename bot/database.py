@@ -1,4 +1,4 @@
-﻿"""
+"""
 database.py — SQLite Persistence Layer
 
 Stores trades, positions, wallets, and paper-trading balances so everything
@@ -21,6 +21,15 @@ def _get_connection() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row  # lets us access columns by name
     conn.execute("PRAGMA journal_mode=WAL")  # better concurrent access
     return conn
+
+
+
+def _ensure_columns(cursor: sqlite3.Cursor, table: str, columns: dict[str, str]) -> None:
+    """Add missing columns to an existing SQLite table (idempotent migration)."""
+    existing = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})").fetchall()}
+    for name, decl in columns.items():
+        if name not in existing:
+            cursor.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
 
 def init_db():
@@ -125,13 +134,24 @@ def init_db():
             mode TEXT DEFAULT 'paper',
             opened_at TEXT NOT NULL,
             closed INTEGER DEFAULT 0,
-            trade_buy_id INTEGER
+            trade_buy_id INTEGER,
+            hour_utc INTEGER,
+            day_of_week INTEGER,
+            liquidity REAL DEFAULT 0,
+            curve_pct REAL DEFAULT 0
         )
     """)
     cursor.execute("""
         CREATE INDEX IF NOT EXISTS idx_trade_features_open
         ON trade_features(token_address, closed)
     """)
+    # Migrate older DBs that predate richer entry features
+    _ensure_columns(cursor, "trade_features", {
+        "hour_utc": "INTEGER",
+        "day_of_week": "INTEGER",
+        "liquidity": "REAL DEFAULT 0",
+        "curve_pct": "REAL DEFAULT 0",
+    })
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS trade_outcomes (
@@ -451,15 +471,31 @@ def save_trade_features(
     mode: str = "paper",
     opened_at: str | None = None,
     trade_buy_id: int | None = None,
+    hour_utc: int | None = None,
+    day_of_week: int | None = None,
+    liquidity: float = 0,
+    curve_pct: float = 0,
 ) -> int:
     """Persist structured entry features for a newly opened trade. Returns feature id."""
+    opened = opened_at or datetime.utcnow().isoformat()
+    # Derive time features when not supplied
+    if hour_utc is None or day_of_week is None:
+        try:
+            dt = datetime.fromisoformat(str(opened).replace("Z", "+00:00").replace("+00:00", ""))
+            if hour_utc is None:
+                hour_utc = int(dt.hour)
+            if day_of_week is None:
+                day_of_week = int(dt.weekday())  # Mon=0 .. Sun=6
+        except Exception:
+            hour_utc = hour_utc if hour_utc is not None else None
+            day_of_week = day_of_week if day_of_week is not None else None
     conn = _get_connection()
     cur = conn.execute(
         """INSERT INTO trade_features
            (token_address, symbol, source, filter_score, alpha_score, market_cap,
             holders, buy_tax, sell_tax, lp_locked, buy_size_sol, mode, opened_at,
-            closed, trade_buy_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+            closed, trade_buy_id, hour_utc, day_of_week, liquidity, curve_pct)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)""",
         (
             token_address,
             symbol,
@@ -473,8 +509,12 @@ def save_trade_features(
             1 if lp_locked else 0,
             float(buy_size_sol or 0),
             mode or "paper",
-            opened_at or datetime.utcnow().isoformat(),
+            opened,
             trade_buy_id,
+            hour_utc,
+            day_of_week,
+            float(liquidity or 0),
+            float(curve_pct or 0),
         ),
     )
     feature_id = cur.lastrowid
@@ -545,7 +585,7 @@ def get_joined_closed_trades(limit: int = 500) -> list[dict]:
         """SELECT f.id AS feature_id, f.token_address, f.symbol, f.source,
                   f.filter_score, f.alpha_score, f.market_cap, f.holders,
                   f.buy_tax, f.sell_tax, f.lp_locked, f.buy_size_sol, f.mode,
-                  f.opened_at,
+                  f.opened_at, f.hour_utc, f.day_of_week, f.liquidity, f.curve_pct,
                   o.pnl_sol, o.pnl_pct, o.hold_seconds, o.exit_reason,
                   o.is_win, o.closed_at
            FROM trade_outcomes o

@@ -409,7 +409,7 @@ Maineiac-Snipe can improve filter behavior from its own trade history (paper + l
 ### Limits
 - Not financial advice. Small samples overfit noise.
 - Cold start: until LEARNING_MIN_TRADES closed trades, adjustments stay at 0 and defaults remain.
-- .env thresholds are never auto-rewritten.
+- .env thresholds are never auto-rewritten (auto-apply only affects runtime effective gates).
 
 ### Config
 `
@@ -418,6 +418,8 @@ LEARNING_MIN_TRADES=10
 LEARNING_WINDOW=100
 LEARNING_WINDOW_DAYS=30
 LEARNING_MAX_SOFT_ADJUST=8
+LEARNING_AUTO_APPLY_THRESHOLDS=false
+LEARNING_AUTO_APPLY_CAP=5
 `
 
 ### Tests
