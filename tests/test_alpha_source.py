@@ -1,6 +1,9 @@
-"""
+﻿"""
 Offline unit tests for alpha signal parsing/scoring — mocked payloads, no network.
 Run:  python -m unittest tests.test_alpha_source -v
+
+Fixtures below mirror live maineiac-alpha shapes sampled 2026-09-06
+(DexScreener /solana/<addr>, GeckoTerminal /solana/pools/<pair>, etc.).
 """
 
 from __future__ import annotations
@@ -9,7 +12,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -23,15 +26,26 @@ os.environ.setdefault("ALPHA_SCORE_BOOST", "5")
 
 from bot.alpha_source import (  # noqa: E402
     extract_mint,
+    extract_pair,
+    extract_refs,
     parse_symbol_name,
     alpha_item_to_token,
     apply_alpha_boost,
+    resolve_pair_to_mint,
+    canonicalize_mint,
     _unwrap_items,
 )
 
 
 SAMPLE_MINT = "So11111111111111111111111111111111111111112"
 SAMPLE_MINT_2 = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+# Live-shaped DexScreener pump.fun mint (lowercase as returned by alpha)
+LIVE_DEX_MINT = "5ub98xskng5l56xznha193zs9eyqzxfqj4srulqcpump"
+# Live-shaped GeckoTerminal pool (pair — not a mint)
+LIVE_GECKO_PAIR = "CHKR4ZDyridyzSDJt7F3kPfcX6yWbTpSEgqPU3jCt1rQ"
+LIVE_GECKO_BASE_MINT = "48bqpXDhWBXkVUoVCFXviFNHp63hZ8bhTzGRAx22pump"
+# DexScreener lowercases path; real casing recovered via canonicalize_mint
+LIVE_DEX_MINT_CANON = "5Ub98XSkNg5L56XZnHa193ZS9eyQzxFQj4sRULqCpump"
 
 
 class TestExtractMint(unittest.TestCase):
@@ -42,9 +56,73 @@ class TestExtractMint(unittest.TestCase):
         }
         self.assertEqual(extract_mint(item), SAMPLE_MINT)
 
+    def test_dexscreener_live_lowercase_pump_mint(self):
+        item = {
+            "url": f"https://dexscreener.com/solana/{LIVE_DEX_MINT}",
+            "chain": "solana",
+            "title": "5Ub98XSk (5Ub98XSk) on SOLANA",
+            "tags": ["dexscreener", "profiles", "solana"],
+        }
+        self.assertEqual(extract_mint(item), LIVE_DEX_MINT)
+
+    def test_dexscreener_with_query_string(self):
+        item = {
+            "url": f"https://dexscreener.com/solana/{LIVE_DEX_MINT}?embed=1&tab=info",
+            "chain": "solana",
+        }
+        self.assertEqual(extract_mint(item), LIVE_DEX_MINT)
+
     def test_geckoterminal_token_url(self):
         item = {
             "url": f"https://www.geckoterminal.com/solana/tokens/{SAMPLE_MINT_2}",
+            "chain": "solana",
+        }
+        self.assertEqual(extract_mint(item), SAMPLE_MINT_2)
+
+    def test_geckoterminal_pool_is_pair_not_mint(self):
+        """Live alpha new_pool shape — must NOT treat pair as mint offline."""
+        item = {
+            "id": "91549c02a39d5734",
+            "type": "new_pool",
+            "title": "AMD / SOL",
+            "summary": "Vol 24h: $31 | Liquidity: $0",
+            "url": f"https://www.geckoterminal.com/solana/pools/{LIVE_GECKO_PAIR}",
+            "chain": "solana",
+            "score": 1.0,
+            "tags": ["geckoterminal", "new", "solana"],
+        }
+        self.assertIsNone(extract_mint(item))
+        self.assertEqual(extract_pair(item), LIVE_GECKO_PAIR)
+
+    def test_prefer_token_mint_over_pool_pair(self):
+        item = {
+            "url": f"https://www.geckoterminal.com/solana/pools/{LIVE_GECKO_PAIR}",
+            "chain": "solana",
+            "summary": f"CA: {LIVE_GECKO_BASE_MINT}",
+            "tags": [],
+        }
+        refs = extract_refs(item)
+        self.assertEqual(refs.preferred_mint(), LIVE_GECKO_BASE_MINT)
+        self.assertEqual(refs.preferred_pair(), LIVE_GECKO_PAIR)
+        self.assertEqual(extract_mint(item), LIVE_GECKO_BASE_MINT)
+
+    def test_pumpfun_coin_url(self):
+        item = {
+            "url": f"https://pump.fun/coin/{LIVE_DEX_MINT}",
+            "chain": "solana",
+        }
+        self.assertEqual(extract_mint(item), LIVE_DEX_MINT)
+
+    def test_birdeye_solana_query(self):
+        item = {
+            "url": f"https://birdeye.so/token/{SAMPLE_MINT_2}?chain=solana",
+            "chain": "",
+        }
+        self.assertEqual(extract_mint(item), SAMPLE_MINT_2)
+
+    def test_solscan_token_url(self):
+        item = {
+            "url": f"https://solscan.io/token/{SAMPLE_MINT_2}",
             "chain": "solana",
         }
         self.assertEqual(extract_mint(item), SAMPLE_MINT_2)
@@ -56,6 +134,7 @@ class TestExtractMint(unittest.TestCase):
     def test_no_mint(self):
         item = {"url": "https://coingecko.com/en/coins/bitcoin", "chain": ""}
         self.assertIsNone(extract_mint(item))
+        self.assertIsNone(extract_pair(item))
 
 
 class TestParseTitle(unittest.TestCase):
@@ -67,6 +146,10 @@ class TestParseTitle(unittest.TestCase):
     def test_new_prefix(self):
         sym, name = parse_symbol_name("NEW: Frog (FROG)")
         self.assertEqual(sym, "FROG")
+
+    def test_pool_title(self):
+        sym, name = parse_symbol_name("AMD / SOL")
+        self.assertEqual(sym, "AMD")
 
 
 class TestAlphaItemToToken(unittest.TestCase):
@@ -103,6 +186,21 @@ class TestAlphaItemToToken(unittest.TestCase):
         with patch("bot.alpha_source.ALPHA_MIN_SCORE", 6.0):
             self.assertIsNone(alpha_item_to_token(item))
 
+    def test_live_shaped_low_score_dex_still_gated(self):
+        """Real alpha DexScreener profiles score ~2.5 — ALPHA_MIN_SCORE must still gate."""
+        item = {
+            "id": "e8live",
+            "type": "token",
+            "title": "5Ub98XSk (5Ub98XSk) on SOLANA",
+            "url": f"https://dexscreener.com/solana/{LIVE_DEX_MINT}",
+            "chain": "solana",
+            "score": 2.5,
+            "tags": ["dexscreener", "profiles", "solana"],
+        }
+        with patch("bot.alpha_source.ALPHA_MIN_SCORE", 6.0):
+            self.assertEqual(extract_mint(item), LIVE_DEX_MINT)
+            self.assertIsNone(alpha_item_to_token(item))
+
     def test_ethereum_skipped(self):
         eth = "0x1234567890abcdef1234567890abcdef12345678"
         item = {
@@ -116,10 +214,83 @@ class TestAlphaItemToToken(unittest.TestCase):
         }
         self.assertIsNone(alpha_item_to_token(item))
 
+    def test_gecko_pool_with_injected_mint_passes(self):
+        item = {
+            "id": "pool1",
+            "type": "new_pool",
+            "title": "AMD / SOL",
+            "url": f"https://www.geckoterminal.com/solana/pools/{LIVE_GECKO_PAIR}",
+            "chain": "solana",
+            "score": 8.0,
+            "tags": ["geckoterminal", "solana"],
+        }
+        token = alpha_item_to_token(item, mint=LIVE_GECKO_BASE_MINT)
+        self.assertIsNotNone(token)
+        assert token is not None
+        self.assertEqual(token["address"], LIVE_GECKO_BASE_MINT)
+        self.assertEqual(token["symbol"], "AMD")
+
+
+class TestResolvePair(unittest.IsolatedAsyncioTestCase):
+    async def test_resolve_pair_to_mint_mocked(self):
+        pair = LIVE_GECKO_PAIR
+        payload = {
+            "schemaVersion": "1.0.0",
+            "pairs": [
+                {
+                    "pairAddress": pair,
+                    "baseToken": {
+                        "address": LIVE_GECKO_BASE_MINT,
+                        "symbol": "AMD",
+                    },
+                    "quoteToken": {
+                        "address": SAMPLE_MINT,
+                        "symbol": "SOL",
+                    },
+                }
+            ],
+        }
+
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.json.return_value = payload
+
+        mock_client = AsyncMock()
+        mock_client.get.return_value = mock_resp
+
+        mint = await resolve_pair_to_mint(pair, client=mock_client)
+        self.assertEqual(mint, LIVE_GECKO_BASE_MINT)
+        mock_client.get.assert_awaited()
+
+
+
+class TestCanonicalizeMint(unittest.IsolatedAsyncioTestCase):
+    async def test_canonicalize_lowercased_dex_path(self):
+        payload = {
+            "pairs": [
+                {
+                    "baseToken": {
+                        "address": LIVE_DEX_MINT_CANON,
+                        "symbol": "AfD",
+                    },
+                    "quoteToken": {
+                        "address": SAMPLE_MINT,
+                        "symbol": "SOL",
+                    },
+                }
+            ]
+        }
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = payload
+        mock_client = AsyncMock()
+        mock_client.get.return_value = mock_resp
+        out = await canonicalize_mint(LIVE_DEX_MINT, client=mock_client)
+        self.assertEqual(out, LIVE_DEX_MINT_CANON)
+
 
 class TestBoostAndUnwrap(unittest.TestCase):
     def test_boost(self):
-        # base 30 + 8.0 * 5 = 70
         with patch("bot.alpha_source.ALPHA_SCORE_BOOST", 5):
             self.assertEqual(apply_alpha_boost(30, 8.0), 70)
 
@@ -167,20 +338,88 @@ class TestProcessAlphaItemsOffline(unittest.IsolatedAsyncioTestCase):
             sniped.append(token)
             return {"address": token["address"]}
 
+        async def _noop(t):
+            return None
+
+        async def _canon(addr, client=None):
+            return addr
+
         with patch("bot.alpha_source.AUTO_SNIPE", False), patch(
             "bot.alpha_source.ALPHA_MIN_SCORE", 6.0
-        ), patch("bot.alpha_source.notify_high_score_token", new=lambda t: None):
-            # notify is async — stub properly
-            async def _noop(t):
-                return None
-
-            with patch("bot.alpha_source.notify_high_score_token", new=_noop):
-                stats = await process_alpha_items(items, snipe_callback=cb)
+        ), patch("bot.alpha_source.notify_high_score_token", new=_noop), patch(
+            "bot.alpha_source.canonicalize_mint", new=_canon
+        ):
+            stats = await process_alpha_items(items, snipe_callback=cb)
 
         self.assertEqual(stats["candidates"], 1)
         self.assertEqual(stats["scored"], 1)
-        self.assertEqual(stats["sniped"], 0)  # AUTO_SNIPE false
+        self.assertEqual(stats["sniped"], 0)
         self.assertEqual(len(sniped), 0)
+        self.assertEqual(stats["skipped_no_mint"], 1)
+
+    async def test_process_resolves_gecko_pool_pair(self):
+        from bot.alpha_source import process_alpha_items
+
+        items = [
+            {
+                "id": "pool-hi",
+                "type": "new_pool",
+                "title": "AMD / SOL",
+                "summary": "Vol 24h: $31 | Liquidity: $0",
+                "url": f"https://www.geckoterminal.com/solana/pools/{LIVE_GECKO_PAIR}",
+                "chain": "solana",
+                "score": 8.0,
+                "tags": ["geckoterminal", "new", "solana"],
+            },
+        ]
+
+        async def _noop(t):
+            return None
+
+        async def _canon(addr, client=None):
+            return addr
+
+        with patch("bot.alpha_source.AUTO_SNIPE", False), patch(
+            "bot.alpha_source.ALPHA_MIN_SCORE", 6.0
+        ), patch("bot.alpha_source.notify_high_score_token", new=_noop), patch(
+            "bot.alpha_source.resolve_pair_to_mint",
+            new=AsyncMock(return_value=LIVE_GECKO_BASE_MINT),
+        ), patch("bot.alpha_source.canonicalize_mint", new=_canon):
+            stats = await process_alpha_items(items, snipe_callback=None)
+
+        self.assertEqual(stats["candidates"], 1)
+        self.assertEqual(stats["resolved_from_pair"], 1)
+
+    async def test_process_low_score_counted(self):
+        from bot.alpha_source import process_alpha_items
+
+        items = [
+            {
+                "id": "low1",
+                "type": "token",
+                "title": "Low (LOW)",
+                "url": f"https://dexscreener.com/solana/{LIVE_DEX_MINT}",
+                "chain": "solana",
+                "score": 2.5,
+                "tags": ["dexscreener", "solana"],
+            },
+        ]
+
+        async def _noop(t):
+            return None
+
+        async def _canon(addr, client=None):
+            return addr
+
+        with patch("bot.alpha_source.AUTO_SNIPE", False), patch(
+            "bot.alpha_source.ALPHA_MIN_SCORE", 6.0
+        ), patch("bot.alpha_source.notify_high_score_token", new=_noop), patch(
+            "bot.alpha_source.canonicalize_mint", new=_canon
+        ):
+            stats = await process_alpha_items(items, snipe_callback=None)
+
+        self.assertEqual(stats["candidates"], 0)
+        self.assertEqual(stats["skipped_low_score"], 1)
 
 
 if __name__ == "__main__":
