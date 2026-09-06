@@ -14,6 +14,7 @@ Endpoints:
   POST /snipe           → manually snipe a token by address
   POST /wallets/watch   → add a wallet to copy trade
   DELETE /wallets/{addr}→ stop watching a wallet
+  POST /learning/digest → send Telegram learning/risk digest
 
 Run with:
   uvicorn api.server:app --reload --port 8000
@@ -61,6 +62,10 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(run_learning_loop())
     state.log("INFO", "Learning loop task started")
 
+
+    asyncio.create_task(run_digest_loop())
+    state.log("INFO", "Learning digest loop task started")
+
     state.log("INFO", "All bot tasks running ✅")
     await notify_bot_started()
     yield
@@ -95,6 +100,32 @@ async def run_learning_loop():
                 )
         except Exception as e:
             state.log("WARN", f"Learning loop error: {e}")
+
+
+
+async def run_digest_loop():
+    """Periodic Telegram learning digest — never blocks trading tasks."""
+    from bot.config import LEARNING_DIGEST_ENABLED
+    from bot.digest import digest_interval_seconds, send_learning_digest
+    # Wait one interval before first auto-send (manual POST still available immediately)
+    while True:
+        try:
+            interval = max(60.0, float(digest_interval_seconds()))
+        except Exception:
+            interval = 24 * 3600.0
+        await asyncio.sleep(interval)
+        if not LEARNING_DIGEST_ENABLED:
+            continue
+        try:
+            result = await send_learning_digest(force=False)
+            if result.get("sent"):
+                state.log("INFO", "Learning digest sent to Telegram")
+            elif result.get("skipped"):
+                state.log("INFO", f"Learning digest skipped: {result.get('skipped')}")
+            elif not result.get("ok"):
+                state.log("WARN", f"Learning digest error: {result.get('error')}")
+        except Exception as e:
+            state.log("WARN", f"Learning digest loop error: {e}")
 
 
 app = FastAPI(title="Maineiac Snipe API", lifespan=lifespan)
@@ -265,6 +296,19 @@ class SimReplayRequest(BaseModel):
     fixture: str | None = None
     pull_tokens: bool = False
     wipe: bool = False
+
+
+
+@app.post("/learning/digest")
+async def post_learning_digest():
+    """
+    Manually build + send a learning/risk Telegram digest.
+    Returns the message even when Telegram is not configured (sent=false).
+    Does not require LEARNING_DIGEST_ENABLED (force=True).
+    """
+    from bot.digest import send_learning_digest
+    result = await send_learning_digest(force=True)
+    return result
 
 
 @app.post("/learning/sim-replay")

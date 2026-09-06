@@ -289,3 +289,27 @@ The Learning tab shows a brief governor strip (DD, streak, size, max open, coold
 Does **not** bypass the dual live gate (`PAPER_MODE=false` + `CONFIRM_LIVE=YES`).
 Does **not** rewrite `.env`.
 
+
+## Learning digest (Telegram)
+
+Periodic compact Telegram summary of learning + risk state (reuses `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID`).
+
+Includes: paper equity / PnL, trades closed in window + win rate, top source adjustments / cooldowns, risk governor (normal vs stressed), and advisory thresholds.
+
+### Knobs
+```
+LEARNING_DIGEST_ENABLED=true
+LEARNING_DIGEST_HOURS=24
+LEARNING_DIGEST_INTERVAL_MINUTES=0
+```
+When `INTERVAL_MINUTES` is `0`, cadence = `HOURS`. Skips send (logs once) if Telegram is not configured.
+
+### API
+- `POST /learning/digest` — manual trigger (builds message even if Telegram unset; `sent=false`)
+
+Scheduled via asyncio in API lifespan — does not block trading tasks.
+
+### Offline tests
+```
+python -m unittest tests.test_digest -v
+```

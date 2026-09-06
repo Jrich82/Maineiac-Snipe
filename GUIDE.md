@@ -19,6 +19,7 @@
 
 | SQLite Persistence | bot/database.py | Saves trades, positions, wallets to disk — survives restarts |
 | Telegram Alerts | bot/notifications.py | Real-time notifications for snipes, sells, high-score tokens |
+| Learning Digest | bot/digest.py | Periodic Telegram summary of learning + risk |
 | Analytics Dashboard | dashboard + API | Win rate, avg profit, best/worst trade, PnL over time |
 | Improved Filters v2 | bot/filters.py | Top holder concentration, token age, deployer history checks |
 | Paper Trading | bot/paper_broker.py | Simulated buys/sells, virtual SOL balance, no PRIVATE_KEY needed |
