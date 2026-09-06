@@ -21,6 +21,7 @@
 | Telegram Alerts | bot/notifications.py | Real-time notifications for snipes, sells, high-score tokens |
 | Analytics Dashboard | dashboard + API | Win rate, avg profit, best/worst trade, PnL over time |
 | Improved Filters v2 | bot/filters.py | Top holder concentration, token age, deployer history checks |
+| Paper Trading | bot/paper_broker.py | Simulated buys/sells, virtual SOL balance, no PRIVATE_KEY needed |
 
 ### ⏳ NOT YET BUILT (Future Ideas)
 | Feature | What's needed |
@@ -47,6 +48,8 @@ The free public one is too slow for sniping.
 5. Paste that as your `RPC_URL` in the `.env` file
 
 ### Step 2: Create a Dedicated Bot Wallet in Phantom
+**Paper mode tip:** You can skip the wallet/PRIVATE_KEY while `PAPER_MODE=true` and still run the bot for practice.
+
 ⚠️ NEVER use your main wallet for the bot.
 Create a fresh one just for trading.
 
@@ -337,6 +340,44 @@ The new Analytics tab shows:
 - Total trades and total PnL
 
 ---
+
+
+---
+
+## PART 9.5 — PAPER TRADING (DEFAULT)
+
+Paper mode lets you run the full bot (scanner, snipes, TP/SL, copy trade, dashboard)
+**without risking real SOL**. Trades are simulated; Jupiter quotes are used when available.
+
+### Defaults
+```
+PAPER_MODE=true
+PAPER_STARTING_SOL=10
+CONFIRM_LIVE=
+```
+
+- `PRIVATE_KEY` is **not required** in paper mode
+- Dashboard shows a **PAPER** badge plus paper balance / PnL
+- Pausing the bot (`/bot/toggle` or dashboard button) blocks auto-snipes and copy buys
+
+### Going live (intentional dual confirmation)
+Only when **both** are set does the bot send real transactions:
+```
+PAPER_MODE=false
+CONFIRM_LIVE=YES
+PRIVATE_KEY=...
+RPC_URL=...
+```
+If either is wrong/missing, the bot stays in paper mode.
+
+### How sells behave
+- **Paper:** sells update virtual balances and close the position
+- **Live:** if a sell transaction fails, the position is **kept** (not dropped)
+
+### Offline tests
+```powershell
+python -m unittest tests.test_paper_broker -v
+```
 
 ## PART 10 — WHAT WE BUILD NEXT
 

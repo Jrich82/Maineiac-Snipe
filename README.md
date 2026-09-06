@@ -6,6 +6,7 @@ A fast, automated Solana memecoin sniper bot with real-time scanner, safety scor
 
 | Feature | Description |
 |---|---|
+| 📄 **Paper Trading** | Simulated buys/sells with Jupiter quotes — default ON, no PRIVATE_KEY needed |
 | 🔍 **Pump.fun Scanner** | Real-time new token detection via WebSocket |
 | 📊 **Smart Scoring** | 0-100 safety score with holder concentration, deployer history, token age |
 | ⚡ **Auto Sniper** | Buys via Jupiter swap when score threshold is met |
@@ -26,7 +27,8 @@ maineiac-snipe/
 │   ├── config.py         ← Loads settings from .env
 │   ├── scanner.py        ← Pump.fun real-time token scanner
 │   ├── filters.py        ← Token safety scoring (v2 — improved)
-│   ├── sniper.py         ← Buy execution via Jupiter
+│   ├── sniper.py         ← Buy execution via Jupiter (paper or live)
+│   ├── paper_broker.py   ← Simulated broker for PAPER_MODE
 │   ├── trader.py         ← Take profit / stop loss watcher
 │   ├── copier.py         ← Copy trading engine
 │   ├── state.py          ← Shared state with SQLite persistence
@@ -126,8 +128,42 @@ You'll get alerts for: new snipes, TP/SL sells, high-score token sightings, bot 
 
 ---
 
+
+---
+
+## Paper Trading (Default)
+
+Paper mode is **ON by default**. The bot simulates buys/sells using Jupiter quotes
+(with a fallback price if quotes are unavailable). No transactions are signed or sent.
+`PRIVATE_KEY` is optional in paper mode.
+
+### Run paper mode
+```powershell
+# .env should have (defaults if missing):
+# PAPER_MODE=true
+# PAPER_STARTING_SOL=10
+# CONFIRM_LIVE=
+
+uvicorn api.server:app --reload --port 8000
+```
+
+### Enable live trading (dual confirmation required)
+```
+PAPER_MODE=false
+CONFIRM_LIVE=YES
+PRIVATE_KEY=your_real_key
+```
+Both `PAPER_MODE=false` **and** `CONFIRM_LIVE=YES` are required. Anything else stays paper.
+
+### Tests
+```powershell
+python -m unittest tests.test_paper_broker -v
+```
+
 ## ⚠️ Safety
 - Start with 0.1-0.5 SOL while testing
-- Use DEVNET_MODE=true for dry runs
+- Keep PAPER_MODE=true until you are ready for real funds
+- Live requires PAPER_MODE=false AND CONFIRM_LIVE=YES
+- Use DEVNET_MODE=true as an extra dry-run when live is enabled
 - Never share your `.env` file
 - Memecoins are extremely high risk — only risk what you can lose

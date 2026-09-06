@@ -1,30 +1,23 @@
-"""
+﻿"""
 sniper.py — Buy Execution Engine
 
 When the scanner finds a good token, this module:
-  1. Gets a swap quote from Jupiter (best price aggregator on Solana)
-  2. Builds the transaction
-  3. Signs it with your wallet
-  4. Sends it to the network
+  1. (Paper) Simulates the buy via PaperBroker — no signing
+  2. (Live) Gets a Jupiter quote, builds/signs/sends the swap
 
-Jupiter is the best way to swap on Solana — it finds the cheapest
-route across all DEXs (Raydium, Orca, etc.) automatically.
+Live trading requires PAPER_MODE=false AND CONFIRM_LIVE=YES.
+PRIVATE_KEY is only required for live trading.
 """
 
-import asyncio
 import httpx
 import base64
 import base58 as b58
 
-from solders.keypair import Keypair
-from solders.transaction import VersionedTransaction
-from solana.rpc.async_api import AsyncClient
-from solana.rpc.types import TxOpts
-
 from bot.config import (
     PRIVATE_KEY, RPC_URL, BUY_AMOUNT_SOL,
     SLIPPAGE_PERCENT, SOL_MINT,
-    JUPITER_QUOTE_URL, JUPITER_SWAP_URL, DEVNET_MODE
+    JUPITER_QUOTE_URL, JUPITER_SWAP_URL, DEVNET_MODE,
+    is_paper_mode, is_live_trading,
 )
 from bot.filters import is_honeypot
 from bot import state
@@ -34,8 +27,14 @@ from bot.notifications import notify_snipe
 _sniped = set()
 
 
-def _load_keypair() -> Keypair:
-    """Load wallet from private key in .env"""
+def _load_keypair():
+    """Load wallet from private key in .env (live mode only)."""
+    from solders.keypair import Keypair
+    if not PRIVATE_KEY:
+        raise ValueError(
+            "PRIVATE_KEY is required for live trading. "
+            "Set PAPER_MODE=true for paper trading without a key."
+        )
     try:
         key_bytes = b58.b58decode(PRIVATE_KEY)
         return Keypair.from_bytes(key_bytes)
@@ -47,48 +46,64 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
     """
     Main snipe function. Call this with a token dict from the scanner.
     Returns the position dict if successful, None if failed.
-
-    token: dict with at least 'address', 'symbol', 'name'
-    amount_sol: override the default buy amount from .env
     """
     address = token["address"]
     symbol  = token.get("symbol", "???")
 
-    # Don't double-snipe the same token
     if address in _sniped:
         print(f"[SNIPER] Already sniped {symbol}, skipping.")
         return None
 
-    # Hard honeypot check
     if is_honeypot(token):
         state.log("WARN", f"{symbol} failed honeypot check — skipping")
         return None
 
     buy_sol = amount_sol or BUY_AMOUNT_SOL
-    # Convert SOL to lamports (1 SOL = 1,000,000,000 lamports)
-    lamports = int(buy_sol * 1_000_000_000)
-    slippage_bps = int(SLIPPAGE_PERCENT * 100)  # percent → basis points
+
+    # ── Paper path (default) ───────────────────────────────
+    if is_paper_mode():
+        from bot.paper_broker import get_broker
+        broker = get_broker()
+        state.log("SNIPE", f"[PAPER] Attempting to snipe {symbol} — {buy_sol} SOL")
+        position = await broker.buy(token, amount_sol=buy_sol)
+        if not position:
+            return None
+        _sniped.add(address)
+        state.add_position(position)
+        await notify_snipe(position)
+        return position
+
+    # ── Live path — dual confirmation already enforced by is_paper_mode() ──
+    if not is_live_trading():
+        state.log("WARN", "Live trading blocked — set PAPER_MODE=false and CONFIRM_LIVE=YES")
+        return None
 
     if DEVNET_MODE:
         state.log("SNIPE", f"[DEVNET] Would snipe {symbol} — {buy_sol} SOL (dry run)")
         position = {
             "address": address, "symbol": symbol, "name": token.get("name", symbol),
             "amount_sol": buy_sol, "tokens_out": 1_000_000, "entry_price": buy_sol / 1_000_000,
-            "tx_sig": "devnet_simulated", "score": token.get("score", 0),
+            "tx_sig": "devnet_simulated", "score": token.get("score", 0), "paper": False,
         }
         _sniped.add(address)
         state.add_position(position)
-        await notify_snipe(position)  # Send Telegram alert
+        await notify_snipe(position)
         return position
 
-    state.log("SNIPE", f"Attempting to snipe {symbol} — {buy_sol} SOL")
+    lamports = int(buy_sol * 1_000_000_000)
+    slippage_bps = int(SLIPPAGE_PERCENT * 100)
+
+    state.log("SNIPE", f"[LIVE] Attempting to snipe {symbol} — {buy_sol} SOL")
 
     try:
+        from solders.transaction import VersionedTransaction
+        from solana.rpc.async_api import AsyncClient
+        from solana.rpc.types import TxOpts
+
         keypair = _load_keypair()
         wallet_address = str(keypair.pubkey())
 
         async with httpx.AsyncClient(timeout=10) as client:
-            # ── Step 1: Get quote from Jupiter ─────────────────
             quote_params = {
                 "inputMint":   SOL_MINT,
                 "outputMint":  address,
@@ -106,12 +121,11 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
             out_amount = int(quote.get("outAmount", 0))
             print(f"[SNIPER] Quote: {buy_sol} SOL → {out_amount} {symbol} tokens")
 
-            # ── Step 2: Build the swap transaction ─────────────
             swap_payload = {
                 "quoteResponse":         quote,
                 "userPublicKey":         wallet_address,
                 "wrapAndUnwrapSol":      True,
-                "prioritizationFeeLamports": 50000,  # priority fee for fast inclusion
+                "prioritizationFeeLamports": 50000,
             }
             swap_resp = await client.post(JUPITER_SWAP_URL, json=swap_payload)
             swap_resp.raise_for_status()
@@ -121,7 +135,6 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
                 state.log("WARN", f"{symbol} — Could not build swap transaction")
                 return None
 
-            # ── Step 3: Sign and send the transaction ──────────
             tx_bytes = base64.b64decode(swap_data["swapTransaction"])
             tx = VersionedTransaction.from_bytes(tx_bytes)
             tx.sign([keypair])
@@ -133,7 +146,6 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
                 )
                 tx_sig = str(result.value)
 
-        # ── Step 4: Record the position ────────────────────────
         entry_price = (buy_sol * 1e9) / out_amount if out_amount > 0 else 0
         position = {
             "address":     address,
@@ -144,12 +156,13 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
             "entry_price": entry_price,
             "tx_sig":      tx_sig,
             "score":       token.get("score", 0),
+            "paper":       False,
         }
 
         _sniped.add(address)
         state.add_position(position)
-        state.log("BUY", f"{symbol} — {buy_sol} SOL | tx: {tx_sig[:16]}...")
-        await notify_snipe(position)  # Send Telegram alert
+        state.log("BUY", f"[LIVE] {symbol} — {buy_sol} SOL | tx: {tx_sig[:16]}...")
+        await notify_snipe(position)
 
         return position
 

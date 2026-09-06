@@ -1,15 +1,11 @@
-"""
+﻿"""
 state.py — Shared State with SQLite Persistence
 
 This is the "live database" of the bot while it's running.
 The scanner writes tokens here. The trader writes positions here.
 The API reads from here to send data to the dashboard.
 
-NEW: Positions and wallets are now persisted to SQLite via database.py.
-This means your open positions survive bot restarts! 🎉
-
-Think of it like a shared whiteboard all the pieces can read/write,
-but with a backup copy saved to disk.
+Positions and wallets are persisted to SQLite via database.py.
 """
 
 from collections import deque
@@ -20,6 +16,7 @@ from bot.database import (
     update_position_price, save_wallet, delete_wallet, load_all_wallets,
     save_trade,
 )
+from bot.config import is_paper_mode, PAPER_STARTING_SOL
 
 # ── Initialize the database on import ──────────────────────
 init_db()
@@ -28,7 +25,6 @@ init_db()
 _tokens = deque(maxlen=50)
 
 # ── Open positions {token_address: position_dict} ──────────
-# Load any positions that were open when the bot last shut down
 _positions = {}
 for _pos in load_all_positions():
     _positions[_pos["address"]] = _pos
@@ -49,7 +45,6 @@ _status = {
 # ── Copy trading watched wallets (loaded from DB) ──────────
 _watched_wallets = set(load_all_wallets())
 
-# Log how many positions/wallets were restored
 if _positions:
     print(f"[STATE] ♻️ Restored {len(_positions)} open positions from database")
 if _watched_wallets:
@@ -69,10 +64,11 @@ def add_position(position: dict):
     """Add a new position to memory AND save to database."""
     addr = position["address"]
     position["created_at"] = datetime.utcnow().isoformat()
+    if "paper" not in position:
+        position["paper"] = is_paper_mode()
     _positions[addr] = position
-    save_position(position)  # persist to disk
+    save_position(position)
 
-    # Also save the buy trade to history
     save_trade(
         token_address=addr,
         symbol=position.get("symbol", "???"),
@@ -83,15 +79,16 @@ def add_position(position: dict):
         price=position.get("entry_price", 0),
         tx_sig=position.get("tx_sig", ""),
         score=position.get("score", 0),
+        is_paper=bool(position.get("paper")),
     )
 
-    log("BUY", f"{position['symbol']} — {position['amount_sol']} SOL @ ${position['entry_price']:.6f}")
+    mode = "PAPER" if position.get("paper") else "LIVE"
+    log("BUY", f"[{mode}] {position['symbol']} — {position['amount_sol']} SOL @ {position['entry_price']:.8f}")
 
 def update_position(address: str, updates: dict):
     """Update a position in memory AND database."""
     if address in _positions:
         _positions[address].update(updates)
-        # Sync price to database
         if "current_price" in updates:
             update_position_price(
                 address,
@@ -102,7 +99,7 @@ def update_position(address: str, updates: dict):
 def remove_position(address: str):
     """Remove a position from memory AND database."""
     pos = _positions.pop(address, None)
-    delete_position(address)  # remove from disk
+    delete_position(address)
     return pos
 
 def get_positions() -> list:
@@ -114,7 +111,7 @@ def log(log_type: str, message: str):
     """Add a line to the activity log."""
     entry = {
         "time": datetime.utcnow().strftime("%H:%M:%S"),
-        "type": log_type.upper(),  # BUY, SELL, SNIPE, WARN, INFO
+        "type": log_type.upper(),
         "msg": message,
     }
     _logs.appendleft(entry)
@@ -126,11 +123,42 @@ def get_logs() -> list:
 
 # ── Status ─────────────────────────────────────────────────
 def get_status() -> dict:
-    return _status.copy()
+    status = _status.copy()
+    paper = is_paper_mode()
+    status["paper_mode"] = paper
+    status["trading_mode"] = "paper" if paper else "live"
+
+    if paper:
+        try:
+            from bot.paper_broker import get_broker
+            snap = get_broker().get_snapshot()
+            unrealized = get_broker().get_unrealized_pnl_sol(get_positions())
+            status["paper_sol_balance"] = snap["sol_balance"]
+            status["paper_starting_sol"] = snap["starting_sol"]
+            status["paper_realized_pnl_sol"] = snap["realized_pnl_sol"]
+            status["paper_unrealized_pnl_sol"] = round(unrealized, 6)
+            status["paper_pnl_sol"] = round(snap["realized_pnl_sol"] + unrealized, 6)
+        except Exception:
+            status["paper_sol_balance"] = PAPER_STARTING_SOL
+            status["paper_starting_sol"] = PAPER_STARTING_SOL
+            status["paper_realized_pnl_sol"] = 0.0
+            status["paper_unrealized_pnl_sol"] = 0.0
+            status["paper_pnl_sol"] = 0.0
+    else:
+        status["paper_sol_balance"] = None
+        status["paper_starting_sol"] = None
+        status["paper_realized_pnl_sol"] = None
+        status["paper_unrealized_pnl_sol"] = None
+        status["paper_pnl_sol"] = None
+
+    return status
 
 def set_active(active: bool):
     _status["active"] = active
     log("INFO", f"Bot {'ACTIVATED' if active else 'PAUSED'}")
+
+def is_active() -> bool:
+    return bool(_status.get("active", True))
 
 def record_trade(won: bool, pnl_sol: float):
     _status["trades_today"] += 1
@@ -145,13 +173,13 @@ def record_trade(won: bool, pnl_sol: float):
 def watch_wallet(address: str):
     """Add a wallet to watch list in memory AND database."""
     _watched_wallets.add(address)
-    save_wallet(address)  # persist to disk
+    save_wallet(address)
     log("INFO", f"Now watching wallet: {address[:8]}...")
 
 def unwatch_wallet(address: str):
     """Remove a wallet from watch list in memory AND database."""
     _watched_wallets.discard(address)
-    delete_wallet(address)  # remove from disk
+    delete_wallet(address)
 
 def get_watched_wallets() -> list:
     return list(_watched_wallets)

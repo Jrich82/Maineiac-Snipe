@@ -1,4 +1,4 @@
-"""
+﻿"""
 config.py — Loads all settings from .env
 Every other file imports from here instead of reading .env directly.
 """
@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Wallet
+# Wallet (optional in paper mode)
 PRIVATE_KEY = os.getenv("PRIVATE_KEY", "")
 
 # Network — devnet mode for safe testing
@@ -17,6 +17,27 @@ RPC_URL = os.getenv("RPC_URL",
     "https://api.devnet.solana.com" if DEVNET_MODE
     else "https://api.mainnet-beta.solana.com"
 )
+
+# Paper trading (default ON — no real funds at risk)
+PAPER_MODE = os.getenv("PAPER_MODE", "true").lower() == "true"
+PAPER_STARTING_SOL = float(os.getenv("PAPER_STARTING_SOL", "10"))
+CONFIRM_LIVE = os.getenv("CONFIRM_LIVE", "")
+
+
+def is_live_trading() -> bool:
+    """
+    Live trading requires BOTH:
+      PAPER_MODE=false
+      CONFIRM_LIVE=YES
+    Anything else stays in paper mode (safe default).
+    """
+    return (not PAPER_MODE) and CONFIRM_LIVE.strip().upper() == "YES"
+
+
+def is_paper_mode() -> bool:
+    """True unless dual live confirmation is set."""
+    return not is_live_trading()
+
 
 # Trading
 BUY_AMOUNT_SOL     = float(os.getenv("BUY_AMOUNT_SOL", "0.5"))
