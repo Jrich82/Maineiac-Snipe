@@ -634,7 +634,14 @@ async def process_alpha_items(
         if score >= 85:
             await notify_high_score_token(token)
 
-        if AUTO_SNIPE and score >= gate and snipe_callback:
+        try:
+            from bot.learner import should_allow_auto_entry
+            _allow = should_allow_auto_entry(token.get("source"))
+        except Exception:
+            _allow = True
+        if not _allow:
+            print(f"[ALPHA] Auto-snipe paused — source {token.get('source')} on learning cooldown")
+        elif AUTO_SNIPE and score >= gate and snipe_callback:
             if not state.is_active():
                 print(f"[ALPHA] ⏸ Bot paused — skipping auto-snipe of {token['symbol']}")
                 continue

@@ -95,9 +95,34 @@ async def handle_wallet_tx(msg: dict, snipe_callback):
 
     state.log("INFO", f"Wallet {wallet[:8]}... bought token {token_address[:8]}... — copying in {COPY_DELAY_SECONDS}s")
 
+    # Toxic-source cooldown: pause auto copy entries while source=copy is cooled
+    try:
+        from bot.learner import should_allow_auto_entry, apply_source_adjustment
+        if not should_allow_auto_entry("copy"):
+            state.log("WARN", "Copy source on learning cooldown — skipping auto copy entry")
+            return
+    except Exception:
+        apply_source_adjustment = None  # type: ignore
+
     await asyncio.sleep(COPY_DELAY_SECONDS)
 
-    token = {"address": token_address, "symbol": "COPY", "name": "Copy Trade", "source": "copy", "score": 70}
+    base_score = 70
+    try:
+        from bot.learner import apply_source_adjustment as _asa
+        score = _asa(base_score, "copy", wallet=wallet)
+    except Exception:
+        score = base_score
+
+    token = {
+        "address": token_address,
+        "symbol": "COPY",
+        "name": "Copy Trade",
+        "source": "copy",
+        "score": score,
+        "filter_score": base_score,
+        "wallet": wallet,
+        "copy_wallet": wallet,
+    }
 
     if is_honeypot(token):
         state.log("WARN", f"Copy trade target failed honeypot check — skipping")

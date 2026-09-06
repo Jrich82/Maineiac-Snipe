@@ -224,7 +224,7 @@ def get_alpha():
 @app.get("/stats/learning")
 def get_learning():
     """
-    Continuous-learning summary: per-source / hour / DOW stats, soft weights,
+    Continuous-learning summary: per-source / per_wallet / hour / DOW stats, soft weights, source_cooldowns,
     advisory MIN_SCORE / ALPHA_MIN_SCORE recommendations, effective_thresholds,
     and equity_curve points [{t, equity_sol}] from closed trades.
     Soft adjustments + optional capped auto-apply never rewrite .env.
