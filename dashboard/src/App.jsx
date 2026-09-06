@@ -363,6 +363,7 @@ function LearningPanel({ learning, onRefresh }) {
   const walletAdjs = learning.wallet_adjustments || {}
   const cooldowns = learning.source_cooldowns || {}
   const activeCooldowns = Object.entries(cooldowns).filter(([, v]) => v && v.active)
+  const riskGov = learning.risk_governor || null
   const maxEq = Math.max(...curve.map(p => Math.abs(p.equity_sol)), 0.001)
   const startEq = curve.length ? (curve[0].equity_sol - (learning.overall?.total_pnl_sol || 0)) : null
 
@@ -379,6 +380,32 @@ function LearningPanel({ learning, onRefresh }) {
         </div>
         <button style={S.btn('green')} onClick={onRefresh}>↻ Refresh</button>
       </div>
+
+      {/* Risk governor */}
+      {riskGov && (
+        <div style={{
+          background: '#0f1825', padding: '12px 14px', borderRadius: 6,
+          border: `1px solid ${riskGov.paused_auto || riskGov.stressed ? C.red : '#1a2a3a'}`,
+          marginBottom: 16, display: 'flex', flexWrap: 'wrap', gap: 16, alignItems: 'center',
+        }}>
+          <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5 }}>
+            Risk Governor {riskGov.enabled === false ? '(off)' : ''}
+          </div>
+          <div style={{ fontSize: 12, color: riskGov.paused_auto ? C.red : C.green, fontWeight: 700 }}>
+            {riskGov.paused_auto ? 'PAUSED' : (riskGov.stressed ? 'STRESSED' : 'OK')}
+          </div>
+          <div style={{ fontSize: 11, color: C.text }}>
+            DD {Number(riskGov.drawdown_sol ?? 0).toFixed(3)} SOL
+            {' · '}streak {riskGov.loss_streak ?? 0}
+            {' · '}size ×{riskGov.size_multiplier ?? 1}
+            {' · '}max open {riskGov.max_open_positions ?? '—'}
+            {riskGov.cooldown_until ? ` · cool ${String(riskGov.cooldown_until).slice(0, 19)}` : ''}
+          </div>
+          {riskGov.reason && riskGov.reason !== 'ok' && (
+            <div style={{ fontSize: 10, color: C.amber }}>{riskGov.reason}</div>
+          )}
+        </div>
+      )}
 
       {/* Overall + effective */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12, marginBottom: 16 }}>

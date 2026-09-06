@@ -104,3 +104,13 @@ SIM_SEED = int(os.getenv("SIM_SEED", "42"))
 SIM_REPLAY_BUY_SOL = float(os.getenv("SIM_REPLAY_BUY_SOL", str(os.getenv("BUY_AMOUNT_SOL", "0.5"))))
 SIM_FIXTURE_PATH = os.getenv("SIM_FIXTURE_PATH", "fixtures/sim_fixtures.json")
 
+# Learning-aware risk governor (tighten risk on drawdown / losing streaks)
+RISK_GOVERNOR_ENABLED = os.getenv("RISK_GOVERNOR_ENABLED", "true").lower() == "true"
+RISK_MAX_DRAWDOWN_SOL = float(os.getenv("RISK_MAX_DRAWDOWN_SOL", "1.0"))
+RISK_LOSS_STREAK = int(os.getenv("RISK_LOSS_STREAK", "3"))
+RISK_COOLDOWN_MINUTES = int(os.getenv("RISK_COOLDOWN_MINUTES", "30"))
+RISK_SIZE_MULTIPLIER_FLOOR = float(os.getenv("RISK_SIZE_MULTIPLIER_FLOOR", "0.25"))
+RISK_MAX_OPEN_POSITIONS = int(os.getenv("RISK_MAX_OPEN_POSITIONS", "5"))
+RISK_STRESSED_MAX_OPEN = int(os.getenv("RISK_STRESSED_MAX_OPEN", "1"))
+
+

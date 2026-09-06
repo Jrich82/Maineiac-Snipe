@@ -271,3 +271,21 @@ LEARNING_MAX_WALLET_SOFT_ADJUST=8
 `powershell
 python -m unittest tests.test_learner -v
 `
+
+## Risk governor
+
+Learning-aware risk controls that tighten exposure when the equity curve
+drawdown or a consecutive loss streak crosses configured thresholds.
+
+When triggered (defaults):
+- Buy size multiplier drops to `RISK_SIZE_MULTIPLIER_FLOOR` (default `0.25`)
+- Effective max open positions drops to `RISK_STRESSED_MAX_OPEN` (default `1`)
+- Auto-snipe / auto-copy pauses until `RISK_COOLDOWN_MINUTES` elapses
+- Recovery (drawdown & streak below thresholds **and** cooldown cleared) restores normal limits
+
+Inspect state via `GET /risk` or the `risk_governor` field on `GET /learning`.
+The Learning tab shows a brief governor strip (DD, streak, size, max open, cooldown).
+
+Does **not** bypass the dual live gate (`PAPER_MODE=false` + `CONFIRM_LIVE=YES`).
+Does **not** rewrite `.env`.
+

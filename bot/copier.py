@@ -1,4 +1,4 @@
-﻿"""
+"""
 copier.py — Copy Trading Engine
 
 Watches wallets you specify and copies their buy transactions.
@@ -103,6 +103,16 @@ async def handle_wallet_tx(msg: dict, snipe_callback):
             return
     except Exception:
         apply_source_adjustment = None  # type: ignore
+
+    # Risk governor: drawdown / streak pause + max-open gate
+    try:
+        from bot.risk_governor import check_before_buy
+        _gov_allow, _gov_reason, _ = check_before_buy(auto=True)
+        if not _gov_allow:
+            state.log("WARN", f"Risk governor blocked copy entry — {_gov_reason}")
+            return
+    except Exception:
+        pass
 
     await asyncio.sleep(COPY_DELAY_SECONDS)
 

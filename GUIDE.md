@@ -493,3 +493,11 @@ Here's the roadmap for what's coming:
 5. **Multi-wallet** — spread buys across multiple wallets for larger positions
 
 Just say the word and we'll tackle any of these next!
+
+## Risk governor
+
+Optional learning-aware risk governor (`RISK_GOVERNOR_ENABLED=true` by default).
+Tracks rolling drawdown from closed-trade equity and consecutive loss streaks.
+On threshold breach it cuts buy size (`RISK_SIZE_MULTIPLIER_FLOOR`), reduces
+max open positions (`RISK_STRESSED_MAX_OPEN`), and pauses auto-snipe for
+`RISK_COOLDOWN_MINUTES`. See `GET /risk` and the Learning dashboard strip.
