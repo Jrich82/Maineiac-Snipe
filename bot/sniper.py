@@ -94,6 +94,8 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
             "filter_score": token.get("filter_score", token.get("score", 0)),
             "liquidity": float(token.get("liquidity") or 0),
             "curve_pct": float(token.get("curve_pct") or 0),
+            "wallet": token.get("wallet") or token.get("copy_wallet") or "",
+            "copy_wallet": token.get("copy_wallet") or token.get("wallet") or "",
         }
         _sniped.add(address)
         state.add_position(position)
@@ -177,6 +179,8 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
             "filter_score": token.get("filter_score", token.get("score", 0)),
             "liquidity": float(token.get("liquidity") or 0),
             "curve_pct": float(token.get("curve_pct") or 0),
+            "wallet": token.get("wallet") or token.get("copy_wallet") or "",
+            "copy_wallet": token.get("copy_wallet") or token.get("wallet") or "",
         }
 
         _sniped.add(address)

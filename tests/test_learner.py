@@ -29,6 +29,11 @@ os.environ["LEARNING_WINDOW_DAYS"] = "30"
 os.environ["LEARNING_MAX_SOFT_ADJUST"] = "8"
 os.environ["LEARNING_AUTO_APPLY_THRESHOLDS"] = "false"
 os.environ["LEARNING_AUTO_APPLY_CAP"] = "5"
+os.environ["LEARNING_SOURCE_COOLDOWN_MINUTES"] = "60"
+os.environ["LEARNING_SOURCE_TOXIC_EXPECTANCY"] = "-0.05"
+os.environ["LEARNING_SOURCE_TOXIC_MIN_TRADES"] = "5"
+os.environ["LEARNING_WALLET_MIN_TRADES"] = "3"
+os.environ["LEARNING_MAX_WALLET_SOFT_ADJUST"] = "8"
 
 
 class TestLearner(unittest.TestCase):
@@ -51,6 +56,11 @@ class TestLearner(unittest.TestCase):
         cfg.LEARNING_MAX_SOFT_ADJUST = 8.0
         cfg.LEARNING_AUTO_APPLY_THRESHOLDS = False
         cfg.LEARNING_AUTO_APPLY_CAP = 5.0
+        cfg.LEARNING_SOURCE_COOLDOWN_MINUTES = 60
+        cfg.LEARNING_SOURCE_TOXIC_EXPECTANCY = -0.05
+        cfg.LEARNING_SOURCE_TOXIC_MIN_TRADES = 5
+        cfg.LEARNING_WALLET_MIN_TRADES = 3
+        cfg.LEARNING_MAX_WALLET_SOFT_ADJUST = 8.0
         cfg.MIN_SCORE = 65
         cfg.ALPHA_MIN_SCORE = 2.0
         cfg.PAPER_STARTING_SOL = 10.0
@@ -61,6 +71,19 @@ class TestLearner(unittest.TestCase):
         import bot.learner as learner
         importlib.reload(learner)
         self.learner = learner
+        # Keep learner module constants in sync with patched config
+        self.learner.LEARNING_ENABLED = cfg.LEARNING_ENABLED
+        self.learner.LEARNING_MIN_TRADES = cfg.LEARNING_MIN_TRADES
+        self.learner.LEARNING_WINDOW = cfg.LEARNING_WINDOW
+        self.learner.LEARNING_WINDOW_DAYS = cfg.LEARNING_WINDOW_DAYS
+        self.learner.LEARNING_MAX_SOFT_ADJUST = cfg.LEARNING_MAX_SOFT_ADJUST
+        self.learner.LEARNING_AUTO_APPLY_THRESHOLDS = cfg.LEARNING_AUTO_APPLY_THRESHOLDS
+        self.learner.LEARNING_AUTO_APPLY_CAP = cfg.LEARNING_AUTO_APPLY_CAP
+        self.learner.LEARNING_SOURCE_COOLDOWN_MINUTES = cfg.LEARNING_SOURCE_COOLDOWN_MINUTES
+        self.learner.LEARNING_SOURCE_TOXIC_EXPECTANCY = cfg.LEARNING_SOURCE_TOXIC_EXPECTANCY
+        self.learner.LEARNING_SOURCE_TOXIC_MIN_TRADES = cfg.LEARNING_SOURCE_TOXIC_MIN_TRADES
+        self.learner.LEARNING_WALLET_MIN_TRADES = cfg.LEARNING_WALLET_MIN_TRADES
+        self.learner.LEARNING_MAX_WALLET_SOFT_ADJUST = cfg.LEARNING_MAX_WALLET_SOFT_ADJUST
 
     def tearDown(self):
         self._tmpdir.cleanup()
@@ -77,12 +100,13 @@ class TestLearner(unittest.TestCase):
         day_of_week: int | None = None,
         liquidity: float = 0,
         market_cap: float = 10000,
+        copy_wallet: str = "",
     ):
         for i in range(n):
             opened = (datetime.utcnow() - timedelta(hours=hours_ago + i)).isoformat()
             closed = (datetime.utcnow() - timedelta(hours=hours_ago / 2 + i * 0.1)).isoformat()
             fid = self.db.save_trade_features(
-                token_address=f"mint_{source}_{i}_{pnl_sol}_{hours_ago}",
+                token_address=f"mint_{source}_{i}_{pnl_sol}_{hours_ago}_{copy_wallet[:6]}",
                 symbol=f"{source.upper()}{i}",
                 source=source,
                 filter_score=filter_score,
@@ -98,10 +122,11 @@ class TestLearner(unittest.TestCase):
                 hour_utc=hour_utc,
                 day_of_week=day_of_week,
                 liquidity=liquidity,
+                copy_wallet=copy_wallet,
             )
             self.db.save_trade_outcome(
                 feature_id=fid,
-                token_address=f"mint_{source}_{i}_{pnl_sol}_{hours_ago}",
+                token_address=f"mint_{source}_{i}_{pnl_sol}_{hours_ago}_{copy_wallet[:6]}",
                 symbol=f"{source.upper()}{i}",
                 pnl_sol=pnl_sol,
                 pnl_pct=pnl_sol / 0.5 * 100,
@@ -344,6 +369,87 @@ class TestLearner(unittest.TestCase):
         # Monotonic timestamps
         ts = [p["t"] for p in summary["equity_curve"]]
         self.assertEqual(ts, sorted(ts))
+
+
+
+    def test_per_wallet_stats_and_adjustment(self):
+        """Copy trades with wallets produce per_wallet stats + soft wallet adj."""
+        good = "GoodWallet1111111111111111111111111111111"
+        bad = "BadWallet22222222222222222222222222222222"
+        # Enough overall sample to leave cold start; wallet min = 3
+        self._seed_closed("copy", 70, 0.25, n=4, copy_wallet=good)
+        self._seed_closed("copy", 70, -0.2, n=4, copy_wallet=bad)
+        self._seed_closed("pump", 65, 0.05, n=2)  # filler for overall sample
+        result = self.learner.update_from_history()
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["cold_start"])
+        self.assertIn("per_wallet", result)
+        self.assertIn(good, result["per_wallet"])
+        self.assertIn(bad, result["per_wallet"])
+        self.assertGreater(result["per_wallet"][good]["expectancy_sol"], result["per_wallet"][bad]["expectancy_sol"])
+        good_adj = result["wallet_adjustments"].get(good, 0)
+        bad_adj = result["wallet_adjustments"].get(bad, 0)
+        self.assertGreater(good_adj, bad_adj)
+        boosted = self.learner.apply_source_adjustment(70, "copy", wallet=good)
+        penalized = self.learner.apply_source_adjustment(70, "copy", wallet=bad)
+        self.assertGreaterEqual(boosted, penalized)
+        # Persistence on entry
+        pos = {
+            "address": "CopyMintPersist",
+            "symbol": "CPY",
+            "score": 70,
+            "source": "copy",
+            "copy_wallet": good,
+            "wallet": good,
+            "market_cap": 5000,
+            "holders": 20,
+            "amount_sol": 0.5,
+            "paper": True,
+            "created_at": datetime.utcnow().isoformat(),
+        }
+        fid = self.learner.record_entry_from_position(pos)
+        self.assertIsNotNone(fid)
+        feat = self.db.find_open_feature("CopyMintPersist")
+        self.assertEqual(feat["copy_wallet"], good)
+
+    def test_toxic_source_cooldown_and_recovery(self):
+        """Toxic expectancy starts cooldown; recovery clears it; auto-entry gated."""
+        self.learner.LEARNING_SOURCE_COOLDOWN_MINUTES = 60
+        self.learner.LEARNING_SOURCE_TOXIC_EXPECTANCY = -0.05
+        self.learner.LEARNING_SOURCE_TOXIC_MIN_TRADES = 5
+        self.learner.LEARNING_MIN_TRADES = 5
+        self.cfg.LEARNING_SOURCE_COOLDOWN_MINUTES = 60
+        self.cfg.LEARNING_SOURCE_TOXIC_EXPECTANCY = -0.05
+        self.cfg.LEARNING_SOURCE_TOXIC_MIN_TRADES = 5
+
+        # Toxic pump: 6 losses at -0.2 each → expectancy -0.2
+        self._seed_closed("pump", 70, -0.2, n=6)
+        # Healthy alpha so overall isn't empty-only
+        self._seed_closed("alpha", 80, 0.15, n=5, alpha_score=4.0)
+        result = self.learner.update_from_history()
+        self.assertFalse(result["cold_start"])
+        cds = result["source_cooldowns"]
+        self.assertIn("pump", cds)
+        self.assertTrue(cds["pump"]["active"], msg=cds["pump"])
+        self.assertGreater(cds["pump"]["remaining_minutes"], 0)
+        self.assertTrue(self.learner.is_source_on_cooldown("pump"))
+        self.assertFalse(self.learner.should_allow_auto_entry("pump"))
+        # Alpha should not be cooled (healthy)
+        self.assertFalse(self.learner.is_source_on_cooldown("alpha"))
+
+        # Recovery: add strong pump wins so expectancy recovers above threshold
+        self._seed_closed("pump", 75, 0.5, n=8, hours_ago=0.2)
+        result2 = self.learner.update_from_history()
+        pump2 = result2["source_cooldowns"]["pump"]
+        # Either cleared immediately or no longer toxic; allow_auto should pass when not toxic
+        if result2["per_source"]["pump"]["expectancy_sol"] >= -0.05:
+            self.assertFalse(pump2["active"], msg=pump2)
+            self.assertTrue(self.learner.should_allow_auto_entry("pump"))
+
+        summary = self.learner.get_learning_summary()
+        self.assertIn("source_cooldowns", summary)
+        self.assertIn("per_wallet", summary)
+        self.assertIn("cooldown_config", summary)
 
 
 

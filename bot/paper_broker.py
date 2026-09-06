@@ -215,6 +215,8 @@ class PaperBroker:
             "filter_score": token.get("filter_score", token.get("score", 0)),
             "liquidity": float(token.get("liquidity") or 0),
             "curve_pct": float(token.get("curve_pct") or 0),
+            "wallet": token.get("wallet") or token.get("copy_wallet") or "",
+            "copy_wallet": token.get("copy_wallet") or token.get("wallet") or "",
         }
         state.log(
             "BUY",

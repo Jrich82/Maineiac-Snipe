@@ -359,6 +359,10 @@ function LearningPanel({ learning, onRefresh }) {
   const rec = learning.recommendations || {}
   const eff = learning.effective_thresholds || {}
   const curve = learning.equity_curve || []
+  const perWallet = learning.per_wallet || {}
+  const walletAdjs = learning.wallet_adjustments || {}
+  const cooldowns = learning.source_cooldowns || {}
+  const activeCooldowns = Object.entries(cooldowns).filter(([, v]) => v && v.active)
   const maxEq = Math.max(...curve.map(p => Math.abs(p.equity_sol)), 0.001)
   const startEq = curve.length ? (curve[0].equity_sol - (learning.overall?.total_pnl_sol || 0)) : null
 
@@ -494,6 +498,42 @@ function LearningPanel({ learning, onRefresh }) {
           {Object.keys(learning.per_day_of_week || {}).length === 0 && <div style={{ color: C.muted, fontSize: 11 }}>—</div>}
         </div>
       </div>
+      {/* Wallets + cooldowns */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginTop: 12 }}>
+        <div style={{ background: '#0f1825', padding: 14, borderRadius: 6, border: '1px solid #1a2a3a' }}>
+          <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 8 }}>Copy Wallets</div>
+          {Object.keys(perWallet).length === 0 ? (
+            <div style={{ color: C.muted, fontSize: 11 }}>No copy-wallet stats yet.</div>
+          ) : (
+            Object.entries(perWallet).map(([w, st]) => {
+              const adj = walletAdjs[w] ?? 0
+              const short = w.length > 12 ? `${w.slice(0, 4)}…${w.slice(-4)}` : w
+              return (
+                <div key={w} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, padding: '3px 0', borderBottom: '1px solid #111d28' }}>
+                  <span style={{ color: C.blue }} title={w}>{short}</span>
+                  <span style={{ color: C.text }}>{st.trades}t · {st.win_rate}% · {st.expectancy_sol >= 0 ? '+' : ''}{st.expectancy_sol}</span>
+                  <span style={{ color: adj > 0 ? C.green : adj < 0 ? C.red : C.muted, fontWeight: 700 }}>{adj > 0 ? '+' : ''}{adj}</span>
+                </div>
+              )
+            })
+          )}
+        </div>
+        <div style={{ background: '#0f1825', padding: 14, borderRadius: 6, border: '1px solid #1a2a3a' }}>
+          <div style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1.5, marginBottom: 8 }}>Active Source Cooldowns</div>
+          {activeCooldowns.length === 0 ? (
+            <div style={{ color: C.muted, fontSize: 11 }}>None — all sources eligible for auto-entry.</div>
+          ) : (
+            activeCooldowns.map(([src, cd]) => (
+              <div key={src} style={{ fontSize: 11, padding: '4px 0', borderBottom: '1px solid #111d28' }}>
+                <span style={{ ...S.tag(C.red), marginRight: 8 }}>{src}</span>
+                <span style={{ color: C.amber }}>{cd.remaining_minutes}m left</span>
+                <div style={{ color: C.muted, fontSize: 10, marginTop: 2 }}>{cd.reason || ''}</div>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
     </div>
   )
 }

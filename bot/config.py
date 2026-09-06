@@ -87,3 +87,14 @@ LEARNING_MAX_SOFT_ADJUST = float(os.getenv("LEARNING_MAX_SOFT_ADJUST", "8"))
 # learner recommendations within +/- LEARNING_AUTO_APPLY_CAP. Never rewrites .env.
 LEARNING_AUTO_APPLY_THRESHOLDS = os.getenv("LEARNING_AUTO_APPLY_THRESHOLDS", "false").lower() == "true"
 LEARNING_AUTO_APPLY_CAP = float(os.getenv("LEARNING_AUTO_APPLY_CAP", "5"))
+
+# Toxic source cooldown: pause auto-entries when a source's expectancy is below
+# LEARNING_SOURCE_TOXIC_EXPECTANCY over >= LEARNING_SOURCE_TOXIC_MIN_TRADES in window.
+# Cooldown lasts LEARNING_SOURCE_COOLDOWN_MINUTES; cleared when refreshed stats recover.
+LEARNING_SOURCE_COOLDOWN_MINUTES = int(os.getenv("LEARNING_SOURCE_COOLDOWN_MINUTES", "60"))
+LEARNING_SOURCE_TOXIC_EXPECTANCY = float(os.getenv("LEARNING_SOURCE_TOXIC_EXPECTANCY", "-0.05"))
+LEARNING_SOURCE_TOXIC_MIN_TRADES = int(os.getenv("LEARNING_SOURCE_TOXIC_MIN_TRADES", "5"))
+# Per-wallet copy-trade soft adjustments (filter-score points)
+LEARNING_WALLET_MIN_TRADES = int(os.getenv("LEARNING_WALLET_MIN_TRADES", "3"))
+LEARNING_MAX_WALLET_SOFT_ADJUST = float(os.getenv("LEARNING_MAX_WALLET_SOFT_ADJUST", str(os.getenv("LEARNING_MAX_SOFT_ADJUST", "8"))))
+

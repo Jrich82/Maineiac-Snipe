@@ -221,10 +221,12 @@ python -m unittest tests.test_alpha_source -v
 
 ## Continuous Learning (v2)
 
-The bot records **entry features** (source, scores, MC, liquidity, holders, taxes, LP lock, size, hour_utc, day_of_week, paper/live) when a position opens, and **outcomes** (PnL, hold time, exit reason) when it closes. A lightweight learner (`bot/learner.py`) aggregates win rate / expectancy by source, score bucket, hour, and day-of-week.
+The bot records **entry features** (source, copy_wallet, scores, MC, liquidity, holders, taxes, LP lock, size, hour_utc, day_of_week, paper/live) when a position opens, and **outcomes** (PnL, hold time, exit reason) when it closes. A lightweight learner (`bot/learner.py`) aggregates win rate / expectancy by source, score bucket, hour, and day-of-week.
 
 ### What it changes
 - **Soft score boosts/penalties by source** (capped, default ±8 filter points) applied at scoring time in the scanner / alpha path
+- **Per-wallet copy learning** — win rate / expectancy by `copy_wallet`; soft score nudge on copy snipes
+- **Toxic source cooldown** — pause auto-entries from sources with expectancy below threshold for `LEARNING_SOURCE_COOLDOWN_MINUTES` (clears on recovery)
 - **Recommendations** for MIN_SCORE / ALPHA_MIN_SCORE via GET /learning — advisory only, **never rewrites .env**
 
 ### What it does NOT do
@@ -241,10 +243,15 @@ LEARNING_WINDOW_DAYS=30
 LEARNING_MAX_SOFT_ADJUST=8
 LEARNING_AUTO_APPLY_THRESHOLDS=false
 LEARNING_AUTO_APPLY_CAP=5
+LEARNING_SOURCE_COOLDOWN_MINUTES=60
+LEARNING_SOURCE_TOXIC_EXPECTANCY=-0.05
+LEARNING_SOURCE_TOXIC_MIN_TRADES=5
+LEARNING_WALLET_MIN_TRADES=3
+LEARNING_MAX_WALLET_SOFT_ADJUST=8
 `
 
 ### API
-- GET /learning or GET /stats/learning — summary, per-source stats, weights, recommendations
+- GET /learning or GET /stats/learning — summary, per-source / per_wallet stats, source_cooldowns, weights, recommendations
 - POST /learning/refresh — force recompute
 
 ### Offline tests

@@ -1,17 +1,19 @@
 """
 learner.py — Continuous learning from closed trade history
 
-Interpretable v2 (no ML frameworks):
+Interpretable v2+ (no ML frameworks):
   - Aggregates win rate / expectancy by source, score buckets, hour_utc, day_of_week
+  - Per-wallet stats for copy trades + soft wallet score adjustments
+  - Toxic source cooldown: pause auto-entries when expectancy is too low
   - Updates soft source score adjustments (boost/penalty in filter points)
   - Exposes recommendations for MIN_SCORE / ALPHA_MIN_SCORE
   - Optional capped auto-apply of those thresholds at runtime (never rewrites .env)
   - Equity curve from closed-trade PnL for the dashboard
   - Cold-start safe: fewer than LEARNING_MIN_TRADES → keep config defaults
 
-Soft adjustments are applied at scoring time (see apply_source_adjustment).
-Threshold recommendations never rewrite .env; auto-apply only nudges runtime
-effective gates within LEARNING_AUTO_APPLY_CAP when enabled.
+Soft adjustments are applied at scoring time (see apply_source_adjustment /
+apply_wallet_adjustment). Threshold recommendations never rewrite .env;
+auto-apply only nudges runtime effective gates within LEARNING_AUTO_APPLY_CAP.
 """
 
 from __future__ import annotations
@@ -29,6 +31,11 @@ from bot.config import (
     LEARNING_MAX_SOFT_ADJUST,
     LEARNING_AUTO_APPLY_THRESHOLDS,
     LEARNING_AUTO_APPLY_CAP,
+    LEARNING_SOURCE_COOLDOWN_MINUTES,
+    LEARNING_SOURCE_TOXIC_EXPECTANCY,
+    LEARNING_SOURCE_TOXIC_MIN_TRADES,
+    LEARNING_WALLET_MIN_TRADES,
+    LEARNING_MAX_WALLET_SOFT_ADJUST,
     MIN_SCORE,
     ALPHA_MIN_SCORE,
     PAPER_STARTING_SOL,
@@ -50,6 +57,20 @@ _SOURCE_ALIASES = {
 def normalize_source(source: str | None) -> str:
     raw = (source or "unknown").strip().lower()
     return _SOURCE_ALIASES.get(raw, raw or "unknown")
+
+
+def normalize_wallet(wallet: str | None) -> str:
+    """Normalize copy-trade wallet address for keys/stats."""
+    return (wallet or "").strip()
+
+
+def _wallet_from_row(row: dict) -> str:
+    """Prefer copy_wallet column; fall back to legacy feature keys."""
+    return normalize_wallet(
+        row.get("copy_wallet")
+        or row.get("wallet")
+        or row.get("copy_source_wallet")
+    )
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -285,6 +306,7 @@ def _update_from_history_inner() -> dict[str, Any]:
     by_hour: dict[str, list] = defaultdict(list)
     by_dow: dict[str, list] = defaultdict(list)
     by_liq: dict[str, list] = defaultdict(list)
+    by_wallet: dict[str, list] = defaultdict(list)
     for r in rows:
         src = normalize_source(r.get("source"))
         by_source[src].append(r)
@@ -300,6 +322,10 @@ def _update_from_history_inner() -> dict[str, Any]:
             dow = opened.weekday() if opened else None
         by_dow[_dow_name(dow)].append(r)
         by_liq[_liquidity_bucket(r.get("liquidity"), r.get("market_cap"))].append(r)
+        # Wallet-level stats for copy trades (and any row that carried a wallet)
+        w = _wallet_from_row(r)
+        if w and src == "copy":
+            by_wallet[w].append(r)
 
     overall = _stats_for(rows)
     per_source = {s: _stats_for(rs) for s, rs in sorted(by_source.items())}
@@ -307,6 +333,7 @@ def _update_from_history_inner() -> dict[str, Any]:
     per_hour = {h: _stats_for(rs) for h, rs in sorted(by_hour.items())}
     per_day_of_week = {d: _stats_for(rs) for d, rs in sorted(by_dow.items())}
     per_liquidity = {k: _stats_for(rs) for k, rs in sorted(by_liq.items())}
+    per_wallet = {w: _stats_for(rs) for w, rs in sorted(by_wallet.items())}
 
     # Soft source adjustments: relative to overall expectancy
     # Positive expectancy sources get a small boost; losers get a penalty.
@@ -330,6 +357,19 @@ def _update_from_history_inner() -> dict[str, Any]:
     for src in ("pump", "alpha", "copy", "manual"):
         source_adjustments.setdefault(src, 0.0)
 
+    # Per-wallet soft adjustments (copy trades only)
+    max_w_adj = abs(float(LEARNING_MAX_WALLET_SOFT_ADJUST))
+    wallet_adjustments: dict[str, float] = {}
+    min_w = max(1, int(LEARNING_WALLET_MIN_TRADES))
+    for w, st in per_wallet.items():
+        if cold or st["trades"] < min_w:
+            wallet_adjustments[w] = 0.0
+            continue
+        delta = st["expectancy_sol"] - baseline
+        wr_delta = (st["win_rate"] - overall["win_rate"]) / 100.0
+        raw_adj = (delta / 0.05) + (wr_delta * 4.0)
+        wallet_adjustments[w] = max(-max_w_adj, min(max_w_adj, round(raw_adj, 2)))
+
     recommendations = _build_recommendations(per_source, per_bucket, overall, cold)
 
     # Persist weights (never overwrite .env)
@@ -340,6 +380,12 @@ def _update_from_history_inner() -> dict[str, Any]:
     })
     for src, adj in source_adjustments.items():
         db.upsert_learned_weight(f"source_adj:{src}", adj, meta=now_meta)
+
+    for w, adj in wallet_adjustments.items():
+        db.upsert_learned_weight(f"wallet_adj:{w}", adj, meta=now_meta)
+
+    # Toxic source cooldowns — pause auto-entries while active
+    source_cooldowns = _update_source_cooldowns(db, per_source, cold, now_meta)
 
     db.upsert_learned_weight(
         "rec_min_score",
@@ -383,7 +429,16 @@ def _update_from_history_inner() -> dict[str, Any]:
         "per_hour": per_hour,
         "per_day_of_week": per_day_of_week,
         "per_liquidity": per_liquidity,
+        "per_wallet": per_wallet,
+        "wallet_adjustments": wallet_adjustments,
         "source_adjustments": source_adjustments,
+        "source_cooldowns": source_cooldowns,
+        "cooldown_config": {
+            "minutes": int(LEARNING_SOURCE_COOLDOWN_MINUTES),
+            "toxic_expectancy": float(LEARNING_SOURCE_TOXIC_EXPECTANCY),
+            "toxic_min_trades": int(LEARNING_SOURCE_TOXIC_MIN_TRADES),
+            "wallet_min_trades": int(LEARNING_WALLET_MIN_TRADES),
+        },
         "recommendations": recommendations,
         "effective_thresholds": effective,
         "equity_curve": equity_curve,
@@ -473,6 +528,143 @@ def _build_recommendations(
     }
 
 
+
+def _update_source_cooldowns(db, per_source: dict, cold: bool, now_meta: str) -> dict[str, Any]:
+    """
+    If a source expectancy is below LEARNING_SOURCE_TOXIC_EXPECTANCY over
+    >= LEARNING_SOURCE_TOXIC_MIN_TRADES, start/refresh a cooldown lasting
+    LEARNING_SOURCE_COOLDOWN_MINUTES. Clear when refreshed stats recover
+    (or cooldown naturally expires).
+    Persists until-epoch in learned_weights as source_cooldown_until:{src}.
+    """
+    now = datetime.utcnow()
+    cooldown_secs = max(0, int(LEARNING_SOURCE_COOLDOWN_MINUTES)) * 60
+    toxic_exp = float(LEARNING_SOURCE_TOXIC_EXPECTANCY)
+    toxic_n = max(1, int(LEARNING_SOURCE_TOXIC_MIN_TRADES))
+    out: dict[str, Any] = {}
+
+    known = set(per_source.keys()) | {"pump", "alpha", "copy", "manual"}
+    for src in sorted(known):
+        key = f"source_cooldown_until:{src}"
+        st = per_source.get(src) or {"trades": 0, "expectancy_sol": 0.0, "win_rate": 0.0}
+        prev_until = float(db.get_learned_weight(key, 0.0) or 0.0)
+        prev_dt = datetime.utcfromtimestamp(prev_until) if prev_until > 0 else None
+        still_active = prev_dt is not None and prev_dt > now
+
+        is_toxic = (
+            not cold
+            and int(st.get("trades") or 0) >= toxic_n
+            and float(st.get("expectancy_sol") or 0) < toxic_exp
+        )
+        recovered = (
+            int(st.get("trades") or 0) >= toxic_n
+            and float(st.get("expectancy_sol") or 0) >= toxic_exp
+        )
+
+        until_dt = None
+        reason = ""
+        if is_toxic and cooldown_secs > 0:
+            # Start or refresh cooldown from now
+            until_dt = now + timedelta(seconds=cooldown_secs)
+            reason = (
+                f"expectancy {st['expectancy_sol']:+.4f} < {toxic_exp} "
+                f"over {st['trades']} trades"
+            )
+            db.upsert_learned_weight(
+                key,
+                until_dt.timestamp(),
+                meta=json.dumps({"reason": reason, **json.loads(now_meta)}),
+            )
+        elif recovered or (prev_until > 0 and not still_active):
+            # Stats recovered or natural expiry → clear
+            db.upsert_learned_weight(key, 0.0, meta=now_meta)
+            until_dt = None
+            reason = "cleared" if recovered else "expired"
+        elif still_active:
+            until_dt = prev_dt
+            # Keep prior reason from meta if available
+            try:
+                weights = db.get_all_learned_weights()
+                meta_raw = (weights.get(key) or {}).get("meta") or "{}"
+                reason = json.loads(meta_raw).get("reason", "active cooldown")
+            except Exception:
+                reason = "active cooldown"
+
+        active = until_dt is not None and until_dt > now
+        remaining = 0
+        if active and until_dt is not None:
+            remaining = max(0, int((until_dt - now).total_seconds() // 60))
+        out[src] = {
+            "active": active,
+            "until": until_dt.isoformat() if active and until_dt else None,
+            "remaining_minutes": remaining if active else 0,
+            "reason": reason if active else (reason if reason in ("cleared", "expired") else ""),
+            "trades": int(st.get("trades") or 0),
+            "expectancy_sol": float(st.get("expectancy_sol") or 0),
+        }
+    return out
+
+
+def is_source_on_cooldown(source: str | None) -> bool:
+    """True when toxic-source cooldown is active for this source."""
+    if not LEARNING_ENABLED:
+        return False
+    try:
+        from bot import database as db
+        src = normalize_source(source)
+        until = float(db.get_learned_weight(f"source_cooldown_until:{src}", 0.0) or 0.0)
+        if until <= 0:
+            return False
+        return datetime.utcfromtimestamp(until) > datetime.utcnow()
+    except Exception:
+        return False
+
+
+def get_source_cooldown_info(source: str | None = None) -> dict[str, Any]:
+    """Active cooldowns map (all sources, or one if source given)."""
+    try:
+        summary = get_learning_summary()
+        cds = summary.get("source_cooldowns") or {}
+        if source is None:
+            return {k: v for k, v in cds.items() if v.get("active")}
+        src = normalize_source(source)
+        info = cds.get(src) or {"active": False}
+        return info
+    except Exception:
+        return {} if source is None else {"active": False}
+
+
+def should_allow_auto_entry(source: str | None) -> bool:
+    """False when learning has paused auto-entries for this source (cooldown)."""
+    return not is_source_on_cooldown(source)
+
+
+def get_wallet_adjustment(wallet: str | None) -> float:
+    """Soft filter-score points for a copy wallet. 0 on cold/disabled/error."""
+    if not LEARNING_ENABLED:
+        return 0.0
+    w = normalize_wallet(wallet)
+    if not w:
+        return 0.0
+    try:
+        from bot import database as db
+        adj = db.get_learned_weight(f"wallet_adj:{w}", 0.0)
+        max_adj = abs(float(LEARNING_MAX_WALLET_SOFT_ADJUST))
+        return max(-max_adj, min(max_adj, float(adj)))
+    except Exception:
+        return 0.0
+
+
+def apply_wallet_adjustment(score: int | float, wallet: str | None) -> int:
+    """Apply soft learned boost/penalty for a copy-trade wallet (0-100)."""
+    try:
+        base = float(score or 0)
+        adj = get_wallet_adjustment(wallet)
+        return int(max(0, min(100, round(base + adj))))
+    except Exception:
+        return int(score or 0)
+
+
 def get_source_adjustment(source: str | None) -> float:
     """Soft filter-score points for a source. 0 on cold start / disabled / error."""
     if not LEARNING_ENABLED:
@@ -487,15 +679,24 @@ def get_source_adjustment(source: str | None) -> float:
         return 0.0
 
 
-def apply_source_adjustment(score: int | float, source: str | None) -> int:
+def apply_source_adjustment(
+    score: int | float,
+    source: str | None,
+    wallet: str | None = None,
+) -> int:
     """
     Apply soft learned boost/penalty to a filter score (0-100).
+    For copy trades, also applies per-wallet adjustment when wallet is set.
     Documented behavior: does NOT change MIN_SCORE env; only nudges the score
     used for auto-snipe gating and display.
     """
     try:
         base = float(score or 0)
         adj = get_source_adjustment(source)
+        if normalize_source(source) == "copy":
+            adj += get_wallet_adjustment(wallet)
+            max_total = abs(float(LEARNING_MAX_SOFT_ADJUST)) + abs(float(LEARNING_MAX_WALLET_SOFT_ADJUST))
+            adj = max(-max_total, min(max_total, adj))
         return int(max(0, min(100, round(base + adj))))
     except Exception:
         return int(score or 0)
@@ -511,6 +712,9 @@ def get_learning_summary() -> dict[str, Any]:
             k: v["value"] for k, v in weights.items()
         }
         result.setdefault("equity_curve", [])
+        result.setdefault("per_wallet", {})
+        result.setdefault("wallet_adjustments", {})
+        result.setdefault("source_cooldowns", {})
         result.setdefault("effective_thresholds", {
             "min_score": get_effective_min_score(),
             "alpha_min_score": get_effective_alpha_min_score(),
@@ -578,6 +782,11 @@ def record_entry_from_position(position: dict) -> int | None:
                 hour_utc = int(opened.hour)
             if day_of_week is None:
                 day_of_week = int(opened.weekday())
+        copy_wallet = normalize_wallet(
+            position.get("copy_wallet")
+            or position.get("wallet")
+            or position.get("copy_source_wallet")
+        )
         return db.save_trade_features(
             token_address=position["address"],
             symbol=position.get("symbol", ""),
@@ -601,6 +810,7 @@ def record_entry_from_position(position: dict) -> int | None:
             day_of_week=int(day_of_week) if day_of_week is not None else None,
             liquidity=float(liq or 0),
             curve_pct=float(position.get("curve_pct") or 0),
+            copy_wallet=copy_wallet,
         )
     except Exception:
         return None

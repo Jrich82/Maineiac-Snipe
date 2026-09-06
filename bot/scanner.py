@@ -111,7 +111,15 @@ async def handle_token(msg: dict, ws, snipe_callback):
 
     # Auto-snipe only when enabled, score high enough, AND bot is active
     # gate uses optional capped learning auto-apply (never rewrites .env)
-    if AUTO_SNIPE and score >= gate and snipe_callback:
+    # Toxic-source cooldown pauses auto-entries for this source
+    try:
+        from bot.learner import should_allow_auto_entry
+        _allow = should_allow_auto_entry(token.get("source"))
+    except Exception:
+        _allow = True
+    if not _allow:
+        print(f"[SCANNER] Auto-snipe paused — source {token.get('source')} on learning cooldown")
+    elif AUTO_SNIPE and score >= gate and snipe_callback:
         if not state.is_active():
             print(f"[SCANNER] ⏸ Bot paused — skipping auto-snipe of {token['symbol']}")
             return

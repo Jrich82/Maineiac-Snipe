@@ -138,7 +138,8 @@ def init_db():
             hour_utc INTEGER,
             day_of_week INTEGER,
             liquidity REAL DEFAULT 0,
-            curve_pct REAL DEFAULT 0
+            curve_pct REAL DEFAULT 0,
+            copy_wallet TEXT DEFAULT ''
         )
     """)
     cursor.execute("""
@@ -151,6 +152,7 @@ def init_db():
         "day_of_week": "INTEGER",
         "liquidity": "REAL DEFAULT 0",
         "curve_pct": "REAL DEFAULT 0",
+        "copy_wallet": "TEXT DEFAULT ''",
     })
 
     cursor.execute("""
@@ -475,6 +477,7 @@ def save_trade_features(
     day_of_week: int | None = None,
     liquidity: float = 0,
     curve_pct: float = 0,
+    copy_wallet: str = "",
 ) -> int:
     """Persist structured entry features for a newly opened trade. Returns feature id."""
     opened = opened_at or datetime.utcnow().isoformat()
@@ -494,8 +497,8 @@ def save_trade_features(
         """INSERT INTO trade_features
            (token_address, symbol, source, filter_score, alpha_score, market_cap,
             holders, buy_tax, sell_tax, lp_locked, buy_size_sol, mode, opened_at,
-            closed, trade_buy_id, hour_utc, day_of_week, liquidity, curve_pct)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)""",
+            closed, trade_buy_id, hour_utc, day_of_week, liquidity, curve_pct, copy_wallet)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)""",
         (
             token_address,
             symbol,
@@ -515,6 +518,7 @@ def save_trade_features(
             day_of_week,
             float(liquidity or 0),
             float(curve_pct or 0),
+            (copy_wallet or "").strip(),
         ),
     )
     feature_id = cur.lastrowid
@@ -586,6 +590,7 @@ def get_joined_closed_trades(limit: int = 500) -> list[dict]:
                   f.filter_score, f.alpha_score, f.market_cap, f.holders,
                   f.buy_tax, f.sell_tax, f.lp_locked, f.buy_size_sol, f.mode,
                   f.opened_at, f.hour_utc, f.day_of_week, f.liquidity, f.curve_pct,
+                  f.copy_wallet,
                   o.pnl_sol, o.pnl_pct, o.hold_seconds, o.exit_reason,
                   o.is_win, o.closed_at
            FROM trade_outcomes o

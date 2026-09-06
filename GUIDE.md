@@ -406,6 +406,12 @@ Maineiac-Snipe can improve filter behavior from its own trade history (paper + l
 3. Soft **source adjustments** nudge the filter score used for auto-snipe (pump / alpha / copy / manual).
 4. GET /learning exposes stats + recommended MIN_SCORE / ALPHA_MIN_SCORE — you apply those manually if you want.
 
+
+### Wallet learning + toxic source cooldown
+- Copy trades persist `copy_wallet` (watched wallet address) on entry features.
+- GET /learning includes `per_wallet`, `wallet_adjustments`, and `source_cooldowns`.
+- If a source's expectancy is below LEARNING_SOURCE_TOXIC_EXPECTANCY over LEARNING_SOURCE_TOXIC_MIN_TRADES, auto-entries from that source pause for LEARNING_SOURCE_COOLDOWN_MINUTES. Cooldown clears when refreshed stats recover.
+
 ### Limits
 - Not financial advice. Small samples overfit noise.
 - Cold start: until LEARNING_MIN_TRADES closed trades, adjustments stay at 0 and defaults remain.
