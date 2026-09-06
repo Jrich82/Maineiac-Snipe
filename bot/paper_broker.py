@@ -1,4 +1,4 @@
-﻿"""
+"""
 paper_broker.py — Simulated trading broker for PAPER_MODE
 
 Buys/sells without signing or sending transactions.
@@ -213,6 +213,8 @@ class PaperBroker:
             "sell_tax": token.get("sell_tax", 0),
             "lp_locked": bool(token.get("lp_locked")),
             "filter_score": token.get("filter_score", token.get("score", 0)),
+            "liquidity": float(token.get("liquidity") or 0),
+            "curve_pct": float(token.get("curve_pct") or 0),
         }
         state.log(
             "BUY",

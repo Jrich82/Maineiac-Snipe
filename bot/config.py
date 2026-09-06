@@ -1,4 +1,4 @@
-﻿"""
+"""
 config.py — Loads all settings from .env
 Every other file imports from here instead of reading .env directly.
 """
@@ -83,3 +83,7 @@ LEARNING_WINDOW = int(os.getenv("LEARNING_WINDOW", "100"))  # last N closed trad
 LEARNING_WINDOW_DAYS = int(os.getenv("LEARNING_WINDOW_DAYS", "30"))  # or last N days (whichever filters more)
 # Soft score adjustment clamp (filter-score points added/subtracted by source)
 LEARNING_MAX_SOFT_ADJUST = float(os.getenv("LEARNING_MAX_SOFT_ADJUST", "8"))
+# Optional: softly nudge runtime effective MIN_SCORE / ALPHA_MIN_SCORE toward
+# learner recommendations within +/- LEARNING_AUTO_APPLY_CAP. Never rewrites .env.
+LEARNING_AUTO_APPLY_THRESHOLDS = os.getenv("LEARNING_AUTO_APPLY_THRESHOLDS", "false").lower() == "true"
+LEARNING_AUTO_APPLY_CAP = float(os.getenv("LEARNING_AUTO_APPLY_CAP", "5"))

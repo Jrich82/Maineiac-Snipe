@@ -1,4 +1,4 @@
-﻿"""
+"""
 api/server.py — FastAPI Backend Server
 
 This is the bridge between the Python bot and your React dashboard.
@@ -224,9 +224,10 @@ def get_alpha():
 @app.get("/stats/learning")
 def get_learning():
     """
-    Continuous-learning summary: per-source stats, soft weights,
-    and advisory MIN_SCORE / ALPHA_MIN_SCORE recommendations.
-    Soft adjustments are applied at scoring time; .env is never rewritten.
+    Continuous-learning summary: per-source / hour / DOW stats, soft weights,
+    advisory MIN_SCORE / ALPHA_MIN_SCORE recommendations, effective_thresholds,
+    and equity_curve points [{t, equity_sol}] from closed trades.
+    Soft adjustments + optional capped auto-apply never rewrite .env.
     """
     from bot.learner import get_learning_summary
     return get_learning_summary()

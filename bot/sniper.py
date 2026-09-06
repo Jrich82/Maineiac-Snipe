@@ -1,4 +1,4 @@
-﻿"""
+"""
 sniper.py — Buy Execution Engine
 
 When the scanner finds a good token, this module:
@@ -92,6 +92,8 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
             "sell_tax": token.get("sell_tax", 0),
             "lp_locked": bool(token.get("lp_locked")),
             "filter_score": token.get("filter_score", token.get("score", 0)),
+            "liquidity": float(token.get("liquidity") or 0),
+            "curve_pct": float(token.get("curve_pct") or 0),
         }
         _sniped.add(address)
         state.add_position(position)
@@ -173,6 +175,8 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
             "sell_tax":    token.get("sell_tax", 0),
             "lp_locked":   bool(token.get("lp_locked")),
             "filter_score": token.get("filter_score", token.get("score", 0)),
+            "liquidity": float(token.get("liquidity") or 0),
+            "curve_pct": float(token.get("curve_pct") or 0),
         }
 
         _sniped.add(address)

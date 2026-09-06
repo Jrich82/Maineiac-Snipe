@@ -1,4 +1,4 @@
-﻿"""
+"""
 scanner.py — Pump.fun Real-Time Token Scanner
 
 Connects to Pump.fun's WebSocket feed and listens for new token launches.
@@ -76,6 +76,8 @@ async def handle_token(msg: dict, ws, snipe_callback):
         "buy_tax":  msg.get("buyTax", 0),
         "sell_tax": msg.get("sellTax", 0),
         "curve_pct": msg.get("vTokensInBondingCurve", 0),
+        # liquidity proxy: SOL in bonding curve when provided by pump portal
+        "liquidity": float(msg.get("vSolInBondingCurve") or msg.get("liquidity") or 0),
         "timestamp": datetime.utcnow().isoformat(),
         "source":   "pump.fun",
     }
@@ -94,7 +96,12 @@ async def handle_token(msg: dict, ws, snipe_callback):
     token["score"] = score
     token["score_reasons"] = reasons
 
-    flag = "🔥" if score >= 80 else "✅" if score >= MIN_SCORE else "❌"
+    try:
+        from bot.learner import get_effective_min_score
+        gate = get_effective_min_score(MIN_SCORE)
+    except Exception:
+        gate = MIN_SCORE
+    flag = "🔥" if score >= 80 else "✅" if score >= gate else "❌"
     print(f"[SCANNER] {flag} {token['symbol']} | Score: {score} | MC: ${token['market_cap']:.0f} | {', '.join(reasons)}")
 
     state.add_token(token)
@@ -103,7 +110,8 @@ async def handle_token(msg: dict, ws, snipe_callback):
         await notify_high_score_token(token)
 
     # Auto-snipe only when enabled, score high enough, AND bot is active
-    if AUTO_SNIPE and score >= MIN_SCORE and snipe_callback:
+    # gate uses optional capped learning auto-apply (never rewrites .env)
+    if AUTO_SNIPE and score >= gate and snipe_callback:
         if not state.is_active():
             print(f"[SCANNER] ⏸ Bot paused — skipping auto-snipe of {token['symbol']}")
             return
