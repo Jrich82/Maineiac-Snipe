@@ -71,6 +71,6 @@ SOL_MINT = "So11111111111111111111111111111111111111112"
 ALPHA_ENABLED = os.getenv("ALPHA_ENABLED", "false").lower() == "true"
 ALPHA_BASE_URL = os.getenv("ALPHA_BASE_URL", "http://127.0.0.1:3005").rstrip("/")
 ALPHA_POLL_SECONDS = int(os.getenv("ALPHA_POLL_SECONDS", "30"))
-ALPHA_MIN_SCORE = float(os.getenv("ALPHA_MIN_SCORE", "6.0"))  # alpha scale 1-10
+ALPHA_MIN_SCORE = float(os.getenv("ALPHA_MIN_SCORE", "2.0"))  # alpha scale 1-10; 6.0 was too high for live alpha (~1-2.5)
 # Multiplier: alpha_score * boost is added to filter score (0-100)
 ALPHA_SCORE_BOOST = float(os.getenv("ALPHA_SCORE_BOOST", "5"))

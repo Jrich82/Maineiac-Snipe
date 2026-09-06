@@ -1,4 +1,4 @@
-﻿"""
+"""
 Offline unit tests for alpha signal parsing/scoring — mocked payloads, no network.
 Run:  python -m unittest tests.test_alpha_source -v
 
@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
 os.environ.setdefault("PAPER_MODE", "true")
 os.environ.setdefault("CONFIRM_LIVE", "")
 os.environ.setdefault("ALPHA_ENABLED", "false")
-os.environ.setdefault("ALPHA_MIN_SCORE", "6.0")
+os.environ.setdefault("ALPHA_MIN_SCORE", "2.0")
 os.environ.setdefault("ALPHA_SCORE_BOOST", "5")
 
 from bot.alpha_source import (  # noqa: E402
@@ -200,6 +200,24 @@ class TestAlphaItemToToken(unittest.TestCase):
         with patch("bot.alpha_source.ALPHA_MIN_SCORE", 6.0):
             self.assertEqual(extract_mint(item), LIVE_DEX_MINT)
             self.assertIsNone(alpha_item_to_token(item))
+
+    def test_default_min_score_admits_live_shaped_2_5(self):
+        """With ALPHA_MIN_SCORE=2.0, live-shaped ~2.5 DexScreener scores become candidates."""
+        item = {
+            "id": "e8live_ok",
+            "type": "token",
+            "title": "5Ub98XSk (5Ub98XSk) on SOLANA",
+            "url": f"https://dexscreener.com/solana/{LIVE_DEX_MINT}",
+            "chain": "solana",
+            "score": 2.5,
+            "tags": ["dexscreener", "profiles", "solana"],
+        }
+        with patch("bot.alpha_source.ALPHA_MIN_SCORE", 2.0):
+            token = alpha_item_to_token(item)
+            self.assertIsNotNone(token)
+            self.assertEqual(token["alpha_score"], 2.5)
+            self.assertEqual(token["address"], LIVE_DEX_MINT)
+
 
     def test_ethereum_skipped(self):
         eth = "0x1234567890abcdef1234567890abcdef12345678"
@@ -420,6 +438,15 @@ class TestProcessAlphaItemsOffline(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(stats["candidates"], 0)
         self.assertEqual(stats["skipped_low_score"], 1)
+
+
+
+class TestConfigAlphaMinScoreDefault(unittest.TestCase):
+    def test_alpha_min_score_default_literal_is_2_0(self):
+        """config.py default must be 2.0 — 6.0 was too high for live alpha (~1.0–2.5)."""
+        src = (Path(__file__).resolve().parent.parent / "bot" / "config.py").read_text(encoding="utf-8")
+        self.assertIn('os.getenv("ALPHA_MIN_SCORE", "2.0")', src)
+        self.assertNotIn('os.getenv("ALPHA_MIN_SCORE", "6.0")', src)
 
 
 if __name__ == "__main__":

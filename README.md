@@ -116,7 +116,7 @@ You'll get alerts for: new snipes, TP/SL sells, high-score token sightings, bot 
 Enable ALPHA_ENABLED=true to poll **maineiac-alpha** (ALPHA_BASE_URL, default http://127.0.0.1:3005) for Solana candidates.
 
 - Mints are extracted from DexScreener / GeckoTerminal / pump.fun / Birdeye / Solscan URLs (token mint preferred over pool pair; pairs resolved when needed).
-- ALPHA_MIN_SCORE (default 6.0 on alpha's 1–10 scale) still gates candidates — paper mode and filters are unchanged.
+- ALPHA_MIN_SCORE (default **2.0** on alpha's 1-10 scale) gates candidates — paper mode and filters are unchanged. The previous default of 6.0 was too high for the current alpha scorer (live Solana signals often score ~1.0–2.5), which yielded 0 candidates; raise it (e.g. 4–6) to be stricter.
 - See GUIDE.md for env details and skip-reason poll messages.
 
 ## API Endpoints
@@ -191,7 +191,7 @@ discovery/priority source alongside the pump.fun WebSocket scanner.
 ALPHA_ENABLED=true
 ALPHA_BASE_URL=http://127.0.0.1:3005
 ALPHA_POLL_SECONDS=30
-ALPHA_MIN_SCORE=6.0
+ALPHA_MIN_SCORE=2.0
 ALPHA_SCORE_BOOST=5
 
 # 3) Restart Snipe (paper mode stays default)
