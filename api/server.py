@@ -240,6 +240,41 @@ def refresh_learning():
     return update_from_history()
 
 
+class SimReplayRequest(BaseModel):
+    trades: int | None = None
+    seed: int | None = None
+    buy_sol: float | None = None
+    fixture: str | None = None
+    pull_tokens: bool = False
+    wipe: bool = False
+
+
+@app.post("/learning/sim-replay")
+def learning_sim_replay(body: SimReplayRequest | None = None):
+    """
+    Paper-only: seed (or wipe) simulation trades for the learning loop.
+    Blocked when not in paper mode so live history cannot be polluted via API.
+    """
+    if not is_paper_mode():
+        raise HTTPException(
+            status_code=403,
+            detail="sim-replay is paper-only; set PAPER_MODE=true",
+        )
+    from bot.sim_replay import run_replay, wipe_sim
+
+    req = body or SimReplayRequest()
+    if req.wipe:
+        return wipe_sim(refresh=True)
+    return run_replay(
+        trades=req.trades,
+        seed=req.seed,
+        buy_sol=req.buy_sol,
+        fixture=req.fixture,
+        pull_tokens=req.pull_tokens,
+        refresh=True,
+    )
+
+
 @app.get("/")
 def root():
     return {

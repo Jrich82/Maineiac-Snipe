@@ -61,10 +61,12 @@ def init_db():
         )
     """)
 
-    # Soft-migrate older DBs that lack is_paper
+    # Soft-migrate older DBs that lack is_paper / is_sim
     cols = {row[1] for row in cursor.execute("PRAGMA table_info(trades)").fetchall()}
     if "is_paper" not in cols:
         cursor.execute("ALTER TABLE trades ADD COLUMN is_paper INTEGER DEFAULT 0")
+    if "is_sim" not in cols:
+        cursor.execute("ALTER TABLE trades ADD COLUMN is_sim INTEGER DEFAULT 0")
 
     # ── Open positions: tokens we currently hold ────────────
     cursor.execute("""
@@ -139,7 +141,8 @@ def init_db():
             day_of_week INTEGER,
             liquidity REAL DEFAULT 0,
             curve_pct REAL DEFAULT 0,
-            copy_wallet TEXT DEFAULT ''
+            copy_wallet TEXT DEFAULT '',
+            is_sim INTEGER DEFAULT 0
         )
     """)
     cursor.execute("""
@@ -153,6 +156,7 @@ def init_db():
         "liquidity": "REAL DEFAULT 0",
         "curve_pct": "REAL DEFAULT 0",
         "copy_wallet": "TEXT DEFAULT ''",
+        "is_sim": "INTEGER DEFAULT 0",
     })
 
     cursor.execute("""
@@ -192,7 +196,8 @@ def save_trade(
     token_address: str, symbol: str, name: str, side: str,
     amount_sol: float, tokens_amount: float = 0, price: float = 0,
     tx_sig: str = "", score: int = 0, reason: str = "",
-    pnl_sol: float = 0, pnl_pct: float = 0, is_paper: bool = False
+    pnl_sol: float = 0, pnl_pct: float = 0, is_paper: bool = False,
+    is_sim: bool = False,
 ) -> int:
     """Save a completed trade (buy or sell) to history. Returns trade id.
 
@@ -200,14 +205,18 @@ def save_trade(
     (via bot.learner) without requiring trader.py changes.
     """
     conn = _get_connection()
+    # Ensure is_sim column exists on older DBs opened without re-init
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
+    if "is_sim" not in cols:
+        conn.execute("ALTER TABLE trades ADD COLUMN is_sim INTEGER DEFAULT 0")
     cur = conn.execute(
         """INSERT INTO trades
            (token_address, symbol, name, side, amount_sol, tokens_amount,
-            price, tx_sig, score, reason, pnl_sol, pnl_pct, created_at, is_paper)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            price, tx_sig, score, reason, pnl_sol, pnl_pct, created_at, is_paper, is_sim)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (token_address, symbol, name, side, amount_sol, tokens_amount,
          price, tx_sig, score, reason, pnl_sol, pnl_pct,
-         datetime.utcnow().isoformat(), 1 if is_paper else 0)
+         datetime.utcnow().isoformat(), 1 if is_paper else 0, 1 if is_sim else 0)
     )
     trade_id = cur.lastrowid
     conn.commit()
@@ -478,6 +487,7 @@ def save_trade_features(
     liquidity: float = 0,
     curve_pct: float = 0,
     copy_wallet: str = "",
+    is_sim: bool = False,
 ) -> int:
     """Persist structured entry features for a newly opened trade. Returns feature id."""
     opened = opened_at or datetime.utcnow().isoformat()
@@ -493,12 +503,15 @@ def save_trade_features(
             hour_utc = hour_utc if hour_utc is not None else None
             day_of_week = day_of_week if day_of_week is not None else None
     conn = _get_connection()
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(trade_features)").fetchall()}
+    if "is_sim" not in cols:
+        conn.execute("ALTER TABLE trade_features ADD COLUMN is_sim INTEGER DEFAULT 0")
     cur = conn.execute(
         """INSERT INTO trade_features
            (token_address, symbol, source, filter_score, alpha_score, market_cap,
             holders, buy_tax, sell_tax, lp_locked, buy_size_sol, mode, opened_at,
-            closed, trade_buy_id, hour_utc, day_of_week, liquidity, curve_pct, copy_wallet)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)""",
+            closed, trade_buy_id, hour_utc, day_of_week, liquidity, curve_pct, copy_wallet, is_sim)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)""",
         (
             token_address,
             symbol,
@@ -519,6 +532,7 @@ def save_trade_features(
             float(liquidity or 0),
             float(curve_pct or 0),
             (copy_wallet or "").strip(),
+            1 if is_sim else 0,
         ),
     )
     feature_id = cur.lastrowid
@@ -635,4 +649,86 @@ def get_learned_weight(key: str, default: float = 0.0) -> float:
     ).fetchone()
     conn.close()
     return float(row["value"]) if row else default
+
+
+def count_sim_features() -> int:
+    """How many sim-marked entry feature rows exist."""
+    conn = _get_connection()
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(trade_features)").fetchall()}
+    if "is_sim" not in cols:
+        conn.close()
+        return 0
+    row = conn.execute(
+        """SELECT COUNT(*) AS n FROM trade_features
+           WHERE is_sim = 1 OR token_address LIKE 'sim_%' OR source LIKE 'sim_%'"""
+    ).fetchone()
+    conn.close()
+    return int(row["n"] if row else 0)
+
+
+def wipe_sim_trades() -> dict:
+    """
+    Delete simulation / paper-replay trades without touching real paper/live history.
+
+    Matches:
+      - trade_features.is_sim = 1
+      - token_address prefix sim_
+      - source prefix sim_
+      - trades.is_sim = 1 or tx_sig / token_address sim_ markers
+    """
+    conn = _get_connection()
+    # Soft-migrate columns if needed
+    feat_cols = {row[1] for row in conn.execute("PRAGMA table_info(trade_features)").fetchall()}
+    if "is_sim" not in feat_cols:
+        conn.execute("ALTER TABLE trade_features ADD COLUMN is_sim INTEGER DEFAULT 0")
+    trade_cols = {row[1] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
+    if "is_sim" not in trade_cols:
+        conn.execute("ALTER TABLE trades ADD COLUMN is_sim INTEGER DEFAULT 0")
+
+    feat_ids = [
+        int(r["id"])
+        for r in conn.execute(
+            """SELECT id FROM trade_features
+               WHERE is_sim = 1 OR token_address LIKE 'sim_%' OR source LIKE 'sim_%'"""
+        ).fetchall()
+    ]
+
+    outcomes_deleted = 0
+    if feat_ids:
+        placeholders = ",".join("?" * len(feat_ids))
+        cur = conn.execute(
+            f"DELETE FROM trade_outcomes WHERE feature_id IN ({placeholders})",
+            feat_ids,
+        )
+        outcomes_deleted = cur.rowcount if cur.rowcount is not None else 0
+        # Also delete any outcomes keyed only by sim token address
+        cur2 = conn.execute(
+            "DELETE FROM trade_outcomes WHERE token_address LIKE 'sim_%'"
+        )
+        outcomes_deleted += cur2.rowcount if cur2.rowcount is not None else 0
+
+    cur_f = conn.execute(
+        """DELETE FROM trade_features
+           WHERE is_sim = 1 OR token_address LIKE 'sim_%' OR source LIKE 'sim_%'"""
+    )
+    features_deleted = cur_f.rowcount if cur_f.rowcount is not None else 0
+
+    cur_t = conn.execute(
+        """DELETE FROM trades
+           WHERE is_sim = 1
+              OR token_address LIKE 'sim_%'
+              OR tx_sig LIKE 'sim_%'
+              OR reason LIKE 'SIM_%'"""
+    )
+    trades_deleted = cur_t.rowcount if cur_t.rowcount is not None else 0
+
+    conn.commit()
+    conn.close()
+    return {
+        "ok": True,
+        "features_deleted": int(features_deleted),
+        "outcomes_deleted": int(outcomes_deleted),
+        "trades_deleted": int(trades_deleted),
+        "feature_ids": feat_ids,
+    }
 

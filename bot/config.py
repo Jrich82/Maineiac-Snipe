@@ -98,3 +98,9 @@ LEARNING_SOURCE_TOXIC_MIN_TRADES = int(os.getenv("LEARNING_SOURCE_TOXIC_MIN_TRAD
 LEARNING_WALLET_MIN_TRADES = int(os.getenv("LEARNING_WALLET_MIN_TRADES", "3"))
 LEARNING_MAX_WALLET_SOFT_ADJUST = float(os.getenv("LEARNING_MAX_WALLET_SOFT_ADJUST", str(os.getenv("LEARNING_MAX_SOFT_ADJUST", "8"))))
 
+# Paper replay / simulation harness (seed learning before live hours)
+SIM_REPLAY_TRADES = int(os.getenv("SIM_REPLAY_TRADES", "20"))
+SIM_SEED = int(os.getenv("SIM_SEED", "42"))
+SIM_REPLAY_BUY_SOL = float(os.getenv("SIM_REPLAY_BUY_SOL", str(os.getenv("BUY_AMOUNT_SOL", "0.5"))))
+SIM_FIXTURE_PATH = os.getenv("SIM_FIXTURE_PATH", "fixtures/sim_fixtures.json")
+

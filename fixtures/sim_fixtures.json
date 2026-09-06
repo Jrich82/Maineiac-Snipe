@@ -1,0 +1,44 @@
+{
+  "candidates": [
+    {
+      "address": "sim_fixture_alpha_01",
+      "symbol": "ALPH1",
+      "name": "Alpha Fixture 1",
+      "source": "alpha",
+      "filter_score": 82,
+      "alpha_score": 6.5,
+      "market_cap": 18000,
+      "holders": 55,
+      "liquidity": 12000,
+      "lp_locked": true,
+      "hours_ago": 2,
+      "outcome": {"exit_reason": "TP", "pnl_pct": 55, "hold_seconds": 900}
+    },
+    {
+      "address": "sim_fixture_pump_01",
+      "symbol": "PMP1",
+      "name": "Pump Fixture 1",
+      "source": "pump",
+      "filter_score": 68,
+      "market_cap": 9000,
+      "holders": 28,
+      "liquidity": 4000,
+      "lp_locked": true,
+      "hours_ago": 3,
+      "outcome": {"exit_reason": "SL", "pnl_pct": -35, "hold_seconds": 400}
+    },
+    {
+      "address": "sim_fixture_copy_01",
+      "symbol": "CPY1",
+      "name": "Copy Fixture 1",
+      "source": "copy",
+      "filter_score": 74,
+      "copy_wallet": "SimWalletAAA1111111111111111111111111111111",
+      "market_cap": 15000,
+      "holders": 40,
+      "liquidity": 8000,
+      "hours_ago": 5,
+      "outcome": {"exit_reason": "TIME", "pnl_pct": 12, "hold_seconds": 3600}
+    }
+  ]
+}
