@@ -110,6 +110,15 @@ You'll get alerts for: new snipes, TP/SL sells, high-score token sightings, bot 
 
 ---
 
+
+## Alpha Signals (Optional)
+
+Enable ALPHA_ENABLED=true to poll **maineiac-alpha** (ALPHA_BASE_URL, default http://127.0.0.1:3005) for Solana candidates.
+
+- Mints are extracted from DexScreener / GeckoTerminal / pump.fun / Birdeye / Solscan URLs (token mint preferred over pool pair; pairs resolved when needed).
+- ALPHA_MIN_SCORE (default 6.0 on alpha's 1–10 scale) still gates candidates — paper mode and filters are unchanged.
+- See GUIDE.md for env details and skip-reason poll messages.
+
 ## API Endpoints
 
 | Method | Path | Description |
