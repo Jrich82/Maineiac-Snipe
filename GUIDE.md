@@ -433,6 +433,55 @@ LEARNING_AUTO_APPLY_CAP=5
 python -m unittest tests.test_learner -v
 `
 
+
+## PART 9c - PAPER REPLAY SIM (SEED LEARNING)
+
+Before live market hours, seed the learning loop with synthetic or fixture closed
+trades so soft weights and GET /learning leave cold-start.
+
+### CLI (recommended)
+```powershell
+# Generate 20 synthetic closed trades + refresh learner
+python -m bot.sim_replay
+
+# Custom count / seed
+python -m bot.sim_replay --trades 30 --seed 7
+
+# Load fixture candidates (fixtures/sim_fixtures.json)
+python -m bot.sim_replay --fixture fixtures/sim_fixtures.json --trades 10
+
+# Optional: pull feature-ish candidates from a running API
+python -m bot.sim_replay --pull-tokens --trades 15
+
+# Wipe ONLY sim trades (keeps real paper/live history), then refresh weights
+python -m bot.sim_replay --wipe-sim
+```
+
+### Markers (idempotent wipe)
+- `trade_features.is_sim = 1` and `trades.is_sim = 1`
+- Token addresses prefixed with `sim_`
+- Buy tx_sig / reasons use `sim_` / `SIM_ENTRY` markers
+
+### Config (.env)
+```
+SIM_REPLAY_TRADES=20
+SIM_SEED=42
+SIM_REPLAY_BUY_SOL=0.5
+SIM_FIXTURE_PATH=fixtures/sim_fixtures.json
+```
+
+### Optional API (paper-only)
+```
+POST /learning/sim-replay
+POST /learning/sim-replay  body: {"wipe": true}
+```
+Returns 403 when not in PAPER_MODE.
+
+### Tests
+```powershell
+python -m unittest tests.test_sim_replay -v
+```
+
 ## PART 10 — WHAT WE BUILD NEXT
 
 Here's the roadmap for what's coming:

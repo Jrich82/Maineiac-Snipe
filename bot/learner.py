@@ -811,6 +811,7 @@ def record_entry_from_position(position: dict) -> int | None:
             liquidity=float(liq or 0),
             curve_pct=float(position.get("curve_pct") or 0),
             copy_wallet=copy_wallet,
+            is_sim=bool(position.get("is_sim") or position.get("sim")),
         )
     except Exception:
         return None

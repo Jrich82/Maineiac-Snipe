@@ -16,6 +16,7 @@ A fast, automated Solana memecoin sniper bot with real-time scanner, safety scor
 | 💾 **SQLite Persistence** | Positions and trade history survive bot restarts |
 | 📈 **Analytics** | Win rate, avg profit, best/worst trade, PnL over time |
 | **Continuous Learning** | Soft source score boosts from closed-trade outcomes + /learning recommendations |
+| **Paper Replay Sim** | Seed learning with synthetic/fixture closed trades before live hours (`python -m bot.sim_replay`) |
 | 🖥 **Live Dashboard** | React UI with auto-refresh, filters, and manual controls |
 
 ## File Structure
@@ -34,11 +35,14 @@ maineiac-snipe/
 │   ├── trader.py         ← Take profit / stop loss watcher
 │   ├── copier.py         ← Copy trading engine
 │   ├── state.py          ← Shared state with SQLite persistence
-│   ├── learner.py       ← Continuous learning from trade history
+│   ├── learner.py        ← Continuous learning from trade history
+│   ├── sim_replay.py     ← Paper replay harness to seed learning
 │   ├── database.py       ← SQLite storage for trades, positions, wallets
 │   └── notifications.py  ← Telegram notification system
 ├── api/
 │   └── server.py         ← FastAPI server (REST API + background tasks)
+├── fixtures/
+│   └── sim_fixtures.json ← Optional paper-replay candidate fixtures
 ├── dashboard/
 │   └── src/
 │       ├── App.jsx       ← Main dashboard UI (Scanner, Positions, Analytics, Copy, Log)
@@ -74,6 +78,15 @@ npm install
 npm run dev
 ```
 Open http://localhost:5173
+
+
+### Seed learning (paper replay)
+```powershell
+python -m bot.sim_replay --trades 20
+python -m bot.sim_replay --wipe-sim
+```
+See GUIDE.md PART 9c for fixtures, API, and config (`SIM_REPLAY_TRADES`, `SIM_SEED`).
+
 
 ---
 
