@@ -113,4 +113,11 @@ RISK_SIZE_MULTIPLIER_FLOOR = float(os.getenv("RISK_SIZE_MULTIPLIER_FLOOR", "0.25
 RISK_MAX_OPEN_POSITIONS = int(os.getenv("RISK_MAX_OPEN_POSITIONS", "5"))
 RISK_STRESSED_MAX_OPEN = int(os.getenv("RISK_STRESSED_MAX_OPEN", "1"))
 
+# Periodic Telegram learning digest (reuses TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)
+LEARNING_DIGEST_ENABLED = os.getenv("LEARNING_DIGEST_ENABLED", "true").lower() == "true"
+LEARNING_DIGEST_HOURS = float(os.getenv("LEARNING_DIGEST_HOURS", "24"))  # stats window + default cadence
+# Optional schedule override in minutes (0 = use LEARNING_DIGEST_HOURS)
+LEARNING_DIGEST_INTERVAL_MINUTES = int(os.getenv("LEARNING_DIGEST_INTERVAL_MINUTES", "0"))
+
+
 

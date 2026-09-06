@@ -5,6 +5,7 @@ Sends real-time alerts to your Telegram chat when important things happen:
   - New snipe executed (bought a token)
   - Take profit or stop loss hit (sold a token)
   - High-score token spotted (even if not auto-sniped)
+  - Periodic learning digests (see bot/digest.py)
 
 Setup:
   1. Message @BotFather on Telegram and create a bot
@@ -20,13 +21,18 @@ from bot.config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 TELEGRAM_API = "https://api.telegram.org/bot{token}/sendMessage"
 
 
-async def send_telegram(message: str):
+def telegram_configured() -> bool:
+    """True when both TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set."""
+    return bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)
+
+
+async def send_telegram(message: str) -> bool:
     """
     Send a message to your Telegram chat.
-    Silently fails if Telegram is not configured (no crash).
+    Returns True on success. Silently fails if Telegram is not configured.
     """
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return  # Telegram not set up — skip silently
+    if not telegram_configured():
+        return False  # Telegram not set up — skip silently
 
     url = TELEGRAM_API.format(token=TELEGRAM_BOT_TOKEN)
     payload = {
@@ -40,10 +46,13 @@ async def send_telegram(message: str):
         async with httpx.AsyncClient(timeout=5) as client:
             resp = await client.post(url, json=payload)
             if resp.status_code != 200:
-                print(f"[TELEGRAM] ⚠️ Failed to send: {resp.status_code}")
+                print(f"[TELEGRAM] Failed to send: {resp.status_code}")
+                return False
+            return True
     except Exception as e:
         # Don't crash the bot if Telegram is down
-        print(f"[TELEGRAM] ⚠️ Send error: {e}")
+        print(f"[TELEGRAM] Send error: {e}")
+        return False
 
 
 # ── Pre-built notification templates ───────────────────────
