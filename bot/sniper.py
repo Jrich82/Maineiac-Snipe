@@ -20,6 +20,7 @@ from bot.config import (
     is_paper_mode, is_live_trading,
 )
 from bot.filters import is_honeypot
+from bot.paper_broker import compute_entry_price
 from bot import state
 from bot.notifications import notify_snipe
 
@@ -123,7 +124,10 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
     try:
         from solders.transaction import VersionedTransaction
         from solana.rpc.async_api import AsyncClient
-        from solana.rpc.types import TxOpts
+        try:
+            from solana.rpc.types import TxOpts  # solana-py < 0.40
+        except ImportError:  # solana-py >= 0.40 moved it
+            from solana.rpc.models import TxOpts
 
         keypair = _load_keypair()
         wallet_address = str(keypair.pubkey())
@@ -171,7 +175,11 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
                 )
                 tx_sig = str(result.value)
 
-        entry_price = (buy_sol * 1e9) / out_amount if out_amount > 0 else 0
+        # SOL per raw token unit: the same unit paper_broker stores and
+        # trader.get_token_price returns. (Previously lamports per raw unit,
+        # 1e9x too large, which made every live position read -100% on its
+        # first tick and stop-loss immediately.)
+        entry_price = compute_entry_price(buy_sol, out_amount)
         position = {
             "address":     address,
             "symbol":      symbol,

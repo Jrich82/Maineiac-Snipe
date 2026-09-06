@@ -22,6 +22,8 @@ from bot.notifications import notify_sell
 from bot.database import save_trade
 
 CHECK_INTERVAL = 10
+# Entry vs first-observed-price ratio beyond which the trader refuses to act
+FIRST_TICK_MAX_RATIO = 1000.0
 
 
 async def run_trader():
@@ -57,6 +59,22 @@ async def check_position(position: dict):
     current_price = await get_token_price(address)
     if current_price is None:
         return
+
+    # First-tick sanity guard. A position that has never been priced and
+    # whose first observed price differs from entry by >1000x is not a real
+    # 10-second market move; it is a units mismatch or a fabricated fill
+    # (e.g. the paper fallback price). Refuse to act rather than sell into
+    # slippage and record a fictional PnL. Once a sane price has been seen,
+    # normal TP/SL applies, including genuine -90% rugs.
+    if not position.get("current_price"):
+        ratio = current_price / entry
+        if ratio > FIRST_TICK_MAX_RATIO or ratio < 1 / FIRST_TICK_MAX_RATIO:
+            state.log(
+                "CRITICAL",
+                f"{symbol} — entry {entry:.3e} vs first price {current_price:.3e} "
+                f"differ by >{FIRST_TICK_MAX_RATIO:.0f}x; refusing to act (units mismatch?)",
+            )
+            return
 
     pnl_pct = ((current_price - entry) / entry) * 100
 
@@ -155,7 +173,10 @@ async def sell_position(position: dict, reason: str = "MANUAL", pct: float = 100
     try:
         from solders.transaction import VersionedTransaction
         from solana.rpc.async_api import AsyncClient
-        from solana.rpc.types import TxOpts
+        try:
+            from solana.rpc.types import TxOpts  # solana-py < 0.40
+        except ImportError:  # solana-py >= 0.40 moved it
+            from solana.rpc.models import TxOpts
         from bot.sniper import _load_keypair
 
         keypair = _load_keypair()
