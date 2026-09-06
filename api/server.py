@@ -1,11 +1,11 @@
-"""
+﻿"""
 api/server.py — FastAPI Backend Server
 
 This is the bridge between the Python bot and your React dashboard.
 The dashboard makes HTTP requests here to get live data and send commands.
 
 Endpoints:
-  GET  /status          → bot status, P&L, trade count
+  GET  /status          → bot status, P&L, trade count, paper vs live
   GET  /tokens          → live pump.fun token feed
   GET  /positions       → open positions
   GET  /logs            → activity log
@@ -32,15 +32,21 @@ from bot.copier  import run_copier
 from bot.sniper  import execute_snipe
 from bot.database import get_analytics, get_all_trades
 from bot.notifications import notify_bot_started, notify_bot_stopped
+from bot.config import is_paper_mode, PAPER_STARTING_SOL
 
 
-# ── Startup: launch bot tasks in background ────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Start background tasks when the server boots."""
-    state.log("INFO", "Server starting up...")
+    mode = "PAPER" if is_paper_mode() else "LIVE"
+    state.log("INFO", f"Server starting up... trading mode={mode}")
+    if is_paper_mode():
+        from bot.paper_broker import get_broker
+        bal = get_broker().get_sol_balance()
+        state.log("INFO", f"Paper account loaded — {bal:.4f} SOL (start {PAPER_STARTING_SOL})")
+    else:
+        state.log("WARN", "LIVE TRADING ENABLED — real funds at risk")
 
-    # Start scanner, trader, and copier as background tasks
     asyncio.create_task(run_scanner(snipe_callback=execute_snipe))
     asyncio.create_task(run_trader())
     asyncio.create_task(run_copier(snipe_callback=execute_snipe))
@@ -52,10 +58,8 @@ async def lifespan(app: FastAPI):
     state.log("INFO", "Server shutting down.")
 
 
-# ── App setup ──────────────────────────────────────────────
 app = FastAPI(title="Maineiac Snipe API", lifespan=lifespan)
 
-# Allow the React dashboard (running on port 5173) to call this API
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://localhost:3000"],
@@ -64,7 +68,6 @@ app.add_middleware(
 )
 
 
-# ── Request/Response models ────────────────────────────────
 class SnipeRequest(BaseModel):
     address: str
     symbol: str = "MANUAL"
@@ -78,11 +81,9 @@ class BotToggle(BaseModel):
     active: bool
 
 
-# ── Endpoints ──────────────────────────────────────────────
-
 @app.get("/status")
 def get_status():
-    """Overall bot status and performance stats."""
+    """Overall bot status, paper vs live, and performance stats."""
     return state.get_status()
 
 
@@ -106,7 +107,7 @@ def get_logs():
 
 @app.post("/bot/toggle")
 def toggle_bot(body: BotToggle):
-    """Pause or resume the bot."""
+    """Pause or resume the bot (blocks auto-snipes and copy buys when paused)."""
     state.set_active(body.active)
     return {"active": body.active}
 
@@ -114,15 +115,17 @@ def toggle_bot(body: BotToggle):
 @app.post("/snipe")
 async def manual_snipe(body: SnipeRequest):
     """Manually trigger a snipe for a specific token address."""
+    if not state.is_active():
+        raise HTTPException(status_code=400, detail="Bot is paused — resume before sniping")
     token = {
         "address": body.address,
         "symbol":  body.symbol,
         "name":    body.name,
-        "score":   100,  # manual snipe = user override, skip score check
+        "score":   100,
     }
     position = await execute_snipe(token, amount_sol=body.amount_sol)
     if position:
-        return {"success": True, "position": position}
+        return {"success": True, "position": position, "paper_mode": is_paper_mode()}
     raise HTTPException(status_code=400, detail="Snipe failed — check logs")
 
 
@@ -157,8 +160,6 @@ async def close_position(address: str):
     return {"success": True}
 
 
-# ── Analytics ──────────────────────────────────────────────
-
 @app.get("/analytics")
 def get_analytics_endpoint():
     """Trading analytics: win rate, avg profit, best/worst trade, PnL over time."""
@@ -171,7 +172,10 @@ def get_trades(limit: int = 100):
     return get_all_trades(limit=limit)
 
 
-# ── Health check ───────────────────────────────────────────
 @app.get("/")
 def root():
-    return {"status": "ok", "bot": "Maineiac Snipe"}
+    return {
+        "status": "ok",
+        "bot": "Maineiac Snipe",
+        "trading_mode": "paper" if is_paper_mode() else "live",
+    }

@@ -1,15 +1,11 @@
-"""
+﻿"""
 database.py — SQLite Persistence Layer
 
-Stores trades, positions, and wallets so everything survives bot restarts.
-Uses Python's built-in sqlite3 module — no extra packages needed.
-
-The database file lives at data/maineiac.db (auto-created on first run).
+Stores trades, positions, wallets, and paper-trading balances so everything
+survives bot restarts. Uses Python's built-in sqlite3 module.
 """
 
 import sqlite3
-import json
-import os
 from datetime import datetime
 from pathlib import Path
 
@@ -51,9 +47,15 @@ def init_db():
             reason TEXT DEFAULT '',       -- why we sold: 'TP', 'SL', 'MANUAL'
             pnl_sol REAL DEFAULT 0,
             pnl_pct REAL DEFAULT 0,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            is_paper INTEGER DEFAULT 0
         )
     """)
+
+    # Soft-migrate older DBs that lack is_paper
+    cols = {row[1] for row in cursor.execute("PRAGMA table_info(trades)").fetchall()}
+    if "is_paper" not in cols:
+        cursor.execute("ALTER TABLE trades ADD COLUMN is_paper INTEGER DEFAULT 0")
 
     # ── Open positions: tokens we currently hold ────────────
     cursor.execute("""
@@ -68,9 +70,13 @@ def init_db():
             pnl_pct REAL DEFAULT 0,
             tx_sig TEXT DEFAULT '',
             score INTEGER DEFAULT 0,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            is_paper INTEGER DEFAULT 0
         )
     """)
+    cols = {row[1] for row in cursor.execute("PRAGMA table_info(positions)").fetchall()}
+    if "is_paper" not in cols:
+        cursor.execute("ALTER TABLE positions ADD COLUMN is_paper INTEGER DEFAULT 0")
 
     # ── Watched wallets for copy trading ────────────────────
     cursor.execute("""
@@ -78,6 +84,25 @@ def init_db():
             address TEXT PRIMARY KEY,
             label TEXT DEFAULT '',
             added_at TEXT NOT NULL
+        )
+    """)
+
+    # ── Paper trading account (single row) ──────────────────
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS paper_account (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            sol_balance REAL NOT NULL,
+            starting_sol REAL NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS paper_token_balances (
+            token_address TEXT PRIMARY KEY,
+            symbol TEXT DEFAULT '',
+            balance REAL NOT NULL,
+            updated_at TEXT NOT NULL
         )
     """)
 
@@ -92,18 +117,18 @@ def save_trade(
     token_address: str, symbol: str, name: str, side: str,
     amount_sol: float, tokens_amount: float = 0, price: float = 0,
     tx_sig: str = "", score: int = 0, reason: str = "",
-    pnl_sol: float = 0, pnl_pct: float = 0
+    pnl_sol: float = 0, pnl_pct: float = 0, is_paper: bool = False
 ):
     """Save a completed trade (buy or sell) to history."""
     conn = _get_connection()
     conn.execute(
         """INSERT INTO trades
            (token_address, symbol, name, side, amount_sol, tokens_amount,
-            price, tx_sig, score, reason, pnl_sol, pnl_pct, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            price, tx_sig, score, reason, pnl_sol, pnl_pct, created_at, is_paper)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (token_address, symbol, name, side, amount_sol, tokens_amount,
          price, tx_sig, score, reason, pnl_sol, pnl_pct,
-         datetime.utcnow().isoformat())
+         datetime.utcnow().isoformat(), 1 if is_paper else 0)
     )
     conn.commit()
     conn.close()
@@ -127,8 +152,8 @@ def save_position(position: dict):
     conn.execute(
         """INSERT OR REPLACE INTO positions
            (token_address, symbol, name, amount_sol, tokens_out,
-            entry_price, current_price, pnl_pct, tx_sig, score, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            entry_price, current_price, pnl_pct, tx_sig, score, created_at, is_paper)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             position["address"],
             position.get("symbol", "???"),
@@ -141,6 +166,7 @@ def save_position(position: dict):
             position.get("tx_sig", ""),
             position.get("score", 0),
             position.get("created_at", datetime.utcnow().isoformat()),
+            1 if position.get("paper") or position.get("is_paper") else 0,
         )
     )
     conn.commit()
@@ -160,7 +186,6 @@ def load_all_positions() -> list[dict]:
     conn = _get_connection()
     rows = conn.execute("SELECT * FROM positions").fetchall()
     conn.close()
-    # Convert to the format state.py expects
     positions = []
     for row in rows:
         positions.append({
@@ -175,6 +200,7 @@ def load_all_positions() -> list[dict]:
             "tx_sig": row["tx_sig"],
             "score": row["score"],
             "created_at": row["created_at"],
+            "paper": bool(row["is_paper"]) if "is_paper" in row.keys() else False,
         })
     return positions
 
@@ -219,6 +245,55 @@ def load_all_wallets() -> list[str]:
     return [row["address"] for row in rows]
 
 
+# ── PAPER ACCOUNT OPERATIONS ───────────────────────────────
+
+def save_paper_account(sol_balance: float, starting_sol: float):
+    conn = _get_connection()
+    conn.execute(
+        """INSERT OR REPLACE INTO paper_account (id, sol_balance, starting_sol, updated_at)
+           VALUES (1, ?, ?, ?)""",
+        (sol_balance, starting_sol, datetime.utcnow().isoformat())
+    )
+    conn.commit()
+    conn.close()
+
+
+def load_paper_account() -> dict | None:
+    conn = _get_connection()
+    row = conn.execute("SELECT * FROM paper_account WHERE id = 1").fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def save_paper_token_balance(token_address: str, symbol: str, balance: float):
+    conn = _get_connection()
+    conn.execute(
+        """INSERT OR REPLACE INTO paper_token_balances
+           (token_address, symbol, balance, updated_at)
+           VALUES (?, ?, ?, ?)""",
+        (token_address, symbol, balance, datetime.utcnow().isoformat())
+    )
+    conn.commit()
+    conn.close()
+
+
+def delete_paper_token_balance(token_address: str):
+    conn = _get_connection()
+    conn.execute(
+        "DELETE FROM paper_token_balances WHERE token_address = ?",
+        (token_address,)
+    )
+    conn.commit()
+    conn.close()
+
+
+def load_paper_token_balances() -> list[dict]:
+    conn = _get_connection()
+    rows = conn.execute("SELECT * FROM paper_token_balances").fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+
 # ── ANALYTICS QUERIES ──────────────────────────────────────
 
 def get_analytics() -> dict:
@@ -228,12 +303,10 @@ def get_analytics() -> dict:
     """
     conn = _get_connection()
 
-    # Get all sell trades (that's where we know the PnL)
     sells = conn.execute(
         "SELECT * FROM trades WHERE side = 'SELL' ORDER BY id DESC"
     ).fetchall()
 
-    # Get all buy trades
     buys = conn.execute(
         "SELECT * FROM trades WHERE side = 'BUY' ORDER BY id DESC"
     ).fetchall()
@@ -249,19 +322,16 @@ def get_analytics() -> dict:
     best_trade = max(sells, key=lambda s: s["pnl_sol"]) if sells else None
     worst_trade = min(sells, key=lambda s: s["pnl_sol"]) if sells else None
 
-    # PnL over time (daily buckets)
     daily_pnl = {}
     for s in sells:
-        day = s["created_at"][:10]  # YYYY-MM-DD
+        day = s["created_at"][:10]
         daily_pnl[day] = daily_pnl.get(day, 0) + s["pnl_sol"]
 
-    # Convert to sorted list
     pnl_over_time = [
         {"date": day, "pnl_sol": pnl}
         for day, pnl in sorted(daily_pnl.items())
     ]
 
-    # Running total for cumulative PnL
     cumulative = 0
     for entry in pnl_over_time:
         cumulative += entry["pnl_sol"]

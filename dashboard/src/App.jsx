@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+﻿import { useState, useEffect, useRef, useCallback } from 'react'
 import { api } from './api.js'
 
 // ─── THEME CONSTANTS ──────────────────────────────────────
@@ -409,6 +409,9 @@ export default function App() {
   })
 
   const isActive = status?.active ?? false
+  const isPaper = status?.paper_mode ?? true
+  const paperBal = status?.paper_sol_balance
+  const paperPnl = status?.paper_pnl_sol
 
   // ── Scanline effect ───────────────────────────────────────
   const TABS = ['scanner', 'positions', 'analytics', 'copy', 'log']
@@ -451,6 +454,26 @@ export default function App() {
 
         {/* Controls */}
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <span style={{
+            ...S.tag(isPaper ? C.cyan : C.red),
+            fontSize: 10, padding: '4px 10px', letterSpacing: 1,
+          }}>
+            {isPaper ? 'PAPER' : 'LIVE'}
+          </span>
+          {isPaper && paperBal != null && (
+            <div style={{ textAlign: 'right', marginRight: 4 }}>
+              <div style={{ fontSize: 8, color: C.muted, textTransform: 'uppercase', letterSpacing: 1 }}>PAPER BAL</div>
+              <div style={{ fontSize: 13, fontWeight: 700, color: C.cyan }}>{Number(paperBal).toFixed(3)} SOL</div>
+            </div>
+          )}
+          {isPaper && paperPnl != null && (
+            <div style={{ textAlign: 'right', marginRight: 4 }}>
+              <div style={{ fontSize: 8, color: C.muted, textTransform: 'uppercase', letterSpacing: 1 }}>PAPER P&L</div>
+              <div style={{ fontSize: 13, fontWeight: 700, color: paperPnl >= 0 ? C.green : C.red }}>
+                {paperPnl >= 0 ? '+' : ''}{Number(paperPnl).toFixed(3)}
+              </div>
+            </div>
+          )}
           <button
             style={S.btn(isActive ? 'green' : 'amber')}
             onClick={handleToggleBot}
@@ -469,7 +492,7 @@ export default function App() {
         <StatCard label="Wins Today" value={status?.wins ?? 0} color={C.green} />
         <StatCard label="Losses Today" value={status?.losses ?? 0} color={C.red} />
         <StatCard label="Watching Wallets" value={wallets.length} color={C.blue} />
-        <StatCard label="Bot Status" value={isActive ? 'LIVE' : 'PAUSED'} color={isActive ? C.green : C.amber} />
+        <StatCard label="Mode" value={isPaper ? (isActive ? 'PAPER' : 'PAUSED') : (isActive ? 'LIVE' : 'PAUSED')} color={isPaper ? C.cyan : (isActive ? C.red : C.amber)} />
       </div>
 
       {/* Tabs */}
