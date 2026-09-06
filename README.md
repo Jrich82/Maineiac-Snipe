@@ -15,6 +15,7 @@ A fast, automated Solana memecoin sniper bot with real-time scanner, safety scor
 | 📱 **Telegram Alerts** | Real-time notifications for snipes, sells, and high-score tokens |
 | 💾 **SQLite Persistence** | Positions and trade history survive bot restarts |
 | 📈 **Analytics** | Win rate, avg profit, best/worst trade, PnL over time |
+| **Continuous Learning** | Soft source score boosts from closed-trade outcomes + /learning recommendations |
 | 🖥 **Live Dashboard** | React UI with auto-refresh, filters, and manual controls |
 
 ## File Structure
@@ -33,6 +34,7 @@ maineiac-snipe/
 │   ├── trader.py         ← Take profit / stop loss watcher
 │   ├── copier.py         ← Copy trading engine
 │   ├── state.py          ← Shared state with SQLite persistence
+│   ├── learner.py       ← Continuous learning from trade history
 │   ├── database.py       ← SQLite storage for trades, positions, wallets
 │   └── notifications.py  ← Telegram notification system
 ├── api/
@@ -214,3 +216,36 @@ python -m unittest tests.test_alpha_source -v
 - Use DEVNET_MODE=true as an extra dry-run when live is enabled
 - Never share your `.env` file
 - Memecoins are extremely high risk — only risk what you can lose
+
+---
+
+## Continuous Learning (v1)
+
+The bot records **entry features** (source, scores, MC, holders, taxes, LP lock, size, paper/live) when a position opens, and **outcomes** (PnL, hold time, exit reason) when it closes. A lightweight learner (ot/learner.py) aggregates win rate / expectancy by source and score bucket.
+
+### What it changes
+- **Soft score boosts/penalties by source** (capped, default ±8 filter points) applied at scoring time in the scanner / alpha path
+- **Recommendations** for MIN_SCORE / ALPHA_MIN_SCORE via GET /learning — advisory only, **never rewrites .env**
+
+### What it does NOT do
+- Not financial advice; needs adequate sample size (LEARNING_MIN_TRADES, default 10)
+- No heavy ML deps (stdlib + SQLite only)
+- Does not touch Maineiac-Trader or the dual live gate
+
+### Enable / knobs
+`
+LEARNING_ENABLED=true
+LEARNING_MIN_TRADES=10
+LEARNING_WINDOW=100
+LEARNING_WINDOW_DAYS=30
+LEARNING_MAX_SOFT_ADJUST=8
+`
+
+### API
+- GET /learning or GET /stats/learning — summary, per-source stats, weights, recommendations
+- POST /learning/refresh — force recompute
+
+### Offline tests
+`powershell
+python -m unittest tests.test_learner -v
+`

@@ -57,11 +57,43 @@ async def lifespan(app: FastAPI):
     else:
         state.log("INFO", "Alpha signal source off (set ALPHA_ENABLED=true to enable)")
 
+    asyncio.create_task(run_learning_loop())
+    state.log("INFO", "Learning loop task started")
+
     state.log("INFO", "All bot tasks running ✅")
     await notify_bot_started()
     yield
     await notify_bot_stopped()
     state.log("INFO", "Server shutting down.")
+
+
+
+LEARNING_REFRESH_SECONDS = 300  # periodic weight refresh (also runs on each closed trade)
+
+
+async def run_learning_loop():
+    """Periodic learner refresh — cold-start safe, never crashes the bot."""
+    from bot.config import LEARNING_ENABLED
+    from bot.learner import update_from_history
+    # Initial pass so API has weights even before first close
+    try:
+        update_from_history()
+    except Exception:
+        pass
+    while True:
+        await asyncio.sleep(LEARNING_REFRESH_SECONDS)
+        if not LEARNING_ENABLED:
+            continue
+        try:
+            result = update_from_history()
+            if result.get("ok") and not result.get("cold_start"):
+                state.log(
+                    "INFO",
+                    f"Learning updated — sample={result.get('sample_size', 0)} "
+                    f"adj={result.get('source_adjustments', {})}",
+                )
+        except Exception as e:
+            state.log("WARN", f"Learning loop error: {e}")
 
 
 app = FastAPI(title="Maineiac Snipe API", lifespan=lifespan)
@@ -128,6 +160,8 @@ async def manual_snipe(body: SnipeRequest):
         "symbol":  body.symbol,
         "name":    body.name,
         "score":   100,
+        "source":  "manual",
+        "filter_score": 100,
     }
     position = await execute_snipe(token, amount_sol=body.amount_sol)
     if position:
@@ -182,6 +216,27 @@ def get_trades(limit: int = 100):
 def get_alpha():
     """Last alpha poll stats (enabled, candidates, errors)."""
     return state.get_alpha_status()
+
+
+
+
+@app.get("/learning")
+@app.get("/stats/learning")
+def get_learning():
+    """
+    Continuous-learning summary: per-source stats, soft weights,
+    and advisory MIN_SCORE / ALPHA_MIN_SCORE recommendations.
+    Soft adjustments are applied at scoring time; .env is never rewritten.
+    """
+    from bot.learner import get_learning_summary
+    return get_learning_summary()
+
+
+@app.post("/learning/refresh")
+def refresh_learning():
+    """Force a learner recompute from the current trade window."""
+    from bot.learner import update_from_history
+    return update_from_history()
 
 
 @app.get("/")

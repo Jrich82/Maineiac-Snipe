@@ -587,8 +587,17 @@ async def process_alpha_items(
         stats["candidates"] += 1
 
         base, reasons = score_token(token)
+        token["filter_score"] = base
         score = apply_alpha_boost(base, token["alpha_score"])
         reasons = list(reasons) + [f"alpha {token['alpha_score']:.1f}/10 (+boost)"]
+        try:
+            from bot.learner import apply_source_adjustment, get_source_adjustment
+            adj = get_source_adjustment(token.get("source"))
+            score = apply_source_adjustment(score, token.get("source"))
+            if adj:
+                reasons = list(reasons) + [f"learn {adj:+.1f}"]
+        except Exception:
+            pass
         token["score"] = score
         token["score_reasons"] = reasons
         stats["scored"] += 1
