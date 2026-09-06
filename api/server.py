@@ -32,7 +32,8 @@ from bot.copier  import run_copier
 from bot.sniper  import execute_snipe
 from bot.database import get_analytics, get_all_trades
 from bot.notifications import notify_bot_started, notify_bot_stopped
-from bot.config import is_paper_mode, PAPER_STARTING_SOL
+from bot.config import is_paper_mode, PAPER_STARTING_SOL, ALPHA_ENABLED
+from bot.alpha_source import run_alpha_source
 
 
 @asynccontextmanager
@@ -50,6 +51,11 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(run_scanner(snipe_callback=execute_snipe))
     asyncio.create_task(run_trader())
     asyncio.create_task(run_copier(snipe_callback=execute_snipe))
+    if ALPHA_ENABLED:
+        asyncio.create_task(run_alpha_source(snipe_callback=execute_snipe))
+        state.log("INFO", "Alpha signal source task started")
+    else:
+        state.log("INFO", "Alpha signal source off (set ALPHA_ENABLED=true to enable)")
 
     state.log("INFO", "All bot tasks running ✅")
     await notify_bot_started()
@@ -170,6 +176,12 @@ def get_analytics_endpoint():
 def get_trades(limit: int = 100):
     """Recent trade history (buys and sells)."""
     return get_all_trades(limit=limit)
+
+
+@app.get("/alpha")
+def get_alpha():
+    """Last alpha poll stats (enabled, candidates, errors)."""
+    return state.get_alpha_status()
 
 
 @app.get("/")

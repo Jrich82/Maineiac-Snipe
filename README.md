@@ -26,6 +26,7 @@ maineiac-snipe/
 ├── bot/
 │   ├── config.py         ← Loads settings from .env
 │   ├── scanner.py        ← Pump.fun real-time token scanner
+│   ├── alpha_source.py   ← Optional maineiac-alpha REST poller
 │   ├── filters.py        ← Token safety scoring (v2 — improved)
 │   ├── sniper.py         ← Buy execution via Jupiter (paper or live)
 │   ├── paper_broker.py   ← Simulated broker for PAPER_MODE
@@ -114,6 +115,7 @@ You'll get alerts for: new snipes, TP/SL sells, high-score token sightings, bot 
 | Method | Path | Description |
 |---|---|---|
 | GET | `/status` | Bot status and session stats |
+| GET | `/alpha` | Alpha poll stats (if enabled) |
 | GET | `/tokens` | Live token feed |
 | GET | `/positions` | Open positions |
 | GET | `/logs` | Activity log |
@@ -158,6 +160,42 @@ Both `PAPER_MODE=false` **and** `CONFIRM_LIVE=YES` are required. Anything else s
 ### Tests
 ```powershell
 python -m unittest tests.test_paper_broker -v
+```
+
+
+
+## Maineiac Alpha Signals (Optional)
+
+Maineiac Snipe can poll **maineiac-alpha** (REST on port 3005) as an extra
+discovery/priority source alongside the pump.fun WebSocket scanner.
+
+### How it works
+1. Alpha aggregates DexScreener / GeckoTerminal / etc. and exposes `/new-tokens`, `/trending`, `/feed`.
+2. With `ALPHA_ENABLED=true`, Snipe polls those endpoints every `ALPHA_POLL_SECONDS`.
+3. Solana mints are extracted from DexScreener (and similar) URLs.
+4. Candidates go through the existing safety filters + an alpha score boost, then the normal auto-snipe path (still respects `state.active` and paper/live mode).
+
+### Enable
+```powershell
+# 1) Start maineiac-alpha (separate repo) so http://127.0.0.1:3005/health is OK
+# 2) In Maineiac-Snipe .env:
+ALPHA_ENABLED=true
+ALPHA_BASE_URL=http://127.0.0.1:3005
+ALPHA_POLL_SECONDS=30
+ALPHA_MIN_SCORE=6.0
+ALPHA_SCORE_BOOST=5
+
+# 3) Restart Snipe (paper mode stays default)
+uvicorn api.server:app --reload --port 8000
+```
+
+### Status
+- `GET /alpha` — last poll time, candidate counts, errors
+- `GET /status` — includes an `alpha` object with the same stats
+
+### Tests
+```powershell
+python -m unittest tests.test_alpha_source -v
 ```
 
 ## ⚠️ Safety

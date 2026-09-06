@@ -124,6 +124,7 @@ function TokenRow({ token, onSnipe, sniped }) {
             {token.symbol || token.name}
           </span>
           {token.lp_locked && <span style={S.tag(C.green)}>LP🔒</span>}
+          {token.source === 'maineiac-alpha' && <span style={S.tag(C.purple)}>ALPHA</span>}
           {token.buy_tax === 0 && token.sell_tax === 0 && <span style={S.tag(C.blue)}>0% TAX</span>}
         </div>
         <div style={{ fontSize: 9, color: C.muted, fontFamily: "'IBM Plex Mono'" }}>
@@ -485,13 +486,19 @@ export default function App() {
 
       {/* Stat bar */}
       <div style={{
-        display: 'grid', gridTemplateColumns: 'repeat(5,1fr)',
+        display: 'grid', gridTemplateColumns: 'repeat(6,1fr)',
         borderBottom: '1px solid #1a2a3a', flexShrink: 0,
       }}>
         <StatCard label="Open Positions" value={positions.length} sub={positions.length > 0 ? `${positions.length} active` : 'none'} color={positions.length > 0 ? C.amber : C.muted} />
         <StatCard label="Wins Today" value={status?.wins ?? 0} color={C.green} />
         <StatCard label="Losses Today" value={status?.losses ?? 0} color={C.red} />
         <StatCard label="Watching Wallets" value={wallets.length} color={C.blue} />
+        <StatCard
+          label="Alpha"
+          value={status?.alpha?.enabled ? (status.alpha.last_candidates ?? 0) : 'OFF'}
+          sub={status?.alpha?.enabled ? (status.alpha.last_ok === false ? 'poll err' : 'last candidates') : 'enable in .env'}
+          color={status?.alpha?.enabled ? (status.alpha.last_ok === false ? C.red : C.purple) : C.muted}
+        />
         <StatCard label="Mode" value={isPaper ? (isActive ? 'PAPER' : 'PAUSED') : (isActive ? 'LIVE' : 'PAUSED')} color={isPaper ? C.cyan : (isActive ? C.red : C.amber)} />
       </div>
 

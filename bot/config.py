@@ -64,3 +64,13 @@ TELEGRAM_CHAT_ID   = os.getenv("TELEGRAM_CHAT_ID", "")
 
 # SOL mint address (always the same)
 SOL_MINT = "So11111111111111111111111111111111111111112"
+
+# Maineiac Alpha signal source (optional discovery feed)
+# Alpha runs as a separate service (default http://127.0.0.1:3005).
+# When enabled, Snipe polls /new-tokens, /trending, /feed for Solana mints.
+ALPHA_ENABLED = os.getenv("ALPHA_ENABLED", "false").lower() == "true"
+ALPHA_BASE_URL = os.getenv("ALPHA_BASE_URL", "http://127.0.0.1:3005").rstrip("/")
+ALPHA_POLL_SECONDS = int(os.getenv("ALPHA_POLL_SECONDS", "30"))
+ALPHA_MIN_SCORE = float(os.getenv("ALPHA_MIN_SCORE", "6.0"))  # alpha scale 1-10
+# Multiplier: alpha_score * boost is added to filter score (0-100)
+ALPHA_SCORE_BOOST = float(os.getenv("ALPHA_SCORE_BOOST", "5"))
