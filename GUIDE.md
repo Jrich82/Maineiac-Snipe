@@ -22,6 +22,7 @@
 | Analytics Dashboard | dashboard + API | Win rate, avg profit, best/worst trade, PnL over time |
 | Improved Filters v2 | bot/filters.py | Top holder concentration, token age, deployer history checks |
 | Paper Trading | bot/paper_broker.py | Simulated buys/sells, virtual SOL balance, no PRIVATE_KEY needed |
+| Alpha Signals | bot/alpha_source.py | Optional poll of maineiac-alpha REST for Solana mint candidates |
 
 ### ⏳ NOT YET BUILT (Future Ideas)
 | Feature | What's needed |
@@ -120,6 +121,18 @@ Only auto-snipe tokens that score this high or better (0-100).
 - Higher = safer but fewer trades
 - Lower = more trades but more risk
 - 65 is a balanced starting point
+
+
+
+### ALPHA_ENABLED=false
+Pull Solana candidates from **maineiac-alpha** (separate service on port 3005).
+- `false` = scanner + copy trade only (default)
+- `true` = also poll alpha `/new-tokens`, `/trending`, `/feed`
+- Set `ALPHA_BASE_URL` if alpha is not on localhost:3005
+- `ALPHA_MIN_SCORE` uses alpha's 1–10 scale (default 6.0)
+- `ALPHA_SCORE_BOOST` multiplies alpha score into the 0–100 filter score
+
+Alpha never bypasses paper mode or the pause switch — candidates still use filters + honeypot checks before any buy.
 
 ### AUTO_SNIPE=true
 Whether the bot buys automatically when it finds a good token.

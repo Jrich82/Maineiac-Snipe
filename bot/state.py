@@ -50,6 +50,19 @@ if _positions:
 if _watched_wallets:
     print(f"[STATE] ♻️ Restored {len(_watched_wallets)} watched wallets from database")
 
+# ── Alpha signal poll stats ────────────────────────────────
+_alpha = {
+    "enabled": False,
+    "last_poll_at": None,
+    "last_ok": None,
+    "last_candidates": 0,
+    "last_message": "",
+    "poll_count": 0,
+    "error_count": 0,
+    "last_error": "",
+    "total_candidates": 0,
+}
+
 
 # ── Token feed ─────────────────────────────────────────────
 def add_token(token: dict):
@@ -151,6 +164,7 @@ def get_status() -> dict:
         status["paper_unrealized_pnl_sol"] = None
         status["paper_pnl_sol"] = None
 
+    status["alpha"] = get_alpha_status()
     return status
 
 def set_active(active: bool):
@@ -183,3 +197,39 @@ def unwatch_wallet(address: str):
 
 def get_watched_wallets() -> list:
     return list(_watched_wallets)
+
+
+# ── Alpha poll stats ───────────────────────────────────────
+def record_alpha_poll(ok: bool, candidates: int, message: str = "", extra: dict | None = None):
+    """Update last alpha poll result for /status and dashboard."""
+    from bot.config import ALPHA_ENABLED
+    _alpha["enabled"] = bool(ALPHA_ENABLED)
+    _alpha["last_poll_at"] = datetime.utcnow().isoformat()
+    _alpha["last_ok"] = bool(ok)
+    _alpha["last_candidates"] = int(candidates)
+    _alpha["last_message"] = message or ""
+    _alpha["poll_count"] += 1
+    _alpha["total_candidates"] += int(candidates)
+    if extra:
+        _alpha["last_stats"] = extra
+    if not ok:
+        _alpha["error_count"] += 1
+        _alpha["last_error"] = message or "unknown"
+
+
+def record_alpha_poll_error(message: str):
+    """Soft error for a single endpoint during a poll cycle."""
+    _alpha["last_error"] = message
+    _alpha["error_count"] += 1
+
+
+def get_alpha_status() -> dict:
+    from bot.config import (
+        ALPHA_ENABLED, ALPHA_BASE_URL, ALPHA_POLL_SECONDS, ALPHA_MIN_SCORE,
+    )
+    snap = _alpha.copy()
+    snap["enabled"] = bool(ALPHA_ENABLED)
+    snap["base_url"] = ALPHA_BASE_URL
+    snap["poll_seconds"] = ALPHA_POLL_SECONDS
+    snap["min_score"] = ALPHA_MIN_SCORE
+    return snap
