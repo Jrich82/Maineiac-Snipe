@@ -724,6 +724,11 @@ def get_learning_summary() -> dict[str, Any]:
             "config_alpha_min_score": float(ALPHA_MIN_SCORE),
             "rewrites_env": False,
         })
+        try:
+            from bot.risk_governor import get_state as _risk_state
+            result["risk_governor"] = _risk_state()
+        except Exception as _re:
+            result["risk_governor"] = {"ok": False, "error": str(_re)}
         result["disclaimer"] = (
             "Not financial advice. Learned weights need adequate sample size "
             "and can overfit noise. Soft adjustments are capped; "
@@ -744,11 +749,15 @@ def get_learning_summary() -> dict[str, Any]:
 
 
 def on_trade_closed() -> None:
-    """Hook after each closed trade — refresh weights. Never raises."""
-    if not LEARNING_ENABLED:
-        return
+    """Hook after each closed trade — refresh weights + risk governor. Never raises."""
+    if LEARNING_ENABLED:
+        try:
+            update_from_history()
+        except Exception:
+            pass
     try:
-        update_from_history()
+        from bot.risk_governor import on_trade_closed as _risk_on_close
+        _risk_on_close()
     except Exception:
         pass
 

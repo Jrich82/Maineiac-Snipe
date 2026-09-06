@@ -60,6 +60,19 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
 
     buy_sol = amount_sol or BUY_AMOUNT_SOL
 
+    # Risk governor: size cut + max-open (auto pause is enforced by callers;
+    # execute_snipe still respects max open and size multiplier for all paths).
+    # Never bypasses is_paper_mode / is_live_trading dual live gate below.
+    try:
+        from bot.risk_governor import check_before_buy, apply_size_multiplier
+        _gov_allow, _gov_reason, _ = check_before_buy(auto=False)
+        if not _gov_allow:
+            state.log("WARN", f"Risk governor blocked snipe — {_gov_reason}")
+            return None
+        buy_sol = apply_size_multiplier(buy_sol)
+    except Exception:
+        pass
+
     # ── Paper path (default) ───────────────────────────────
     if is_paper_mode():
         from bot.paper_broker import get_broker

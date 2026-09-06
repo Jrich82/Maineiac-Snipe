@@ -21,7 +21,7 @@ import json
 import random
 import uuid
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -240,7 +240,7 @@ def simulate_closed_trade(
     # so profiled TP/SL/TIME durations stick. Shift further back by hours_ago so
     # closed trades spread across the learning window (hold grows by hours_ago*3600;
     # outcome still carries the intended exit_reason / pnl).
-    opened_dt = datetime.utcnow() - timedelta(seconds=hold_s, hours=hours_ago)
+    opened_dt = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=hold_s, hours=hours_ago)
 
     entry_price = 0.00001 * max(0.1, rng.random())
     tokens_out = (buy_sol / entry_price) if entry_price > 0 else buy_sol * 100_000

@@ -52,6 +52,7 @@ export const api = {
   getAnalytics:    () => get('/analytics'),
   getTrades:       (limit = 50) => get(`/trades?limit=${limit}`),
   getLearning:     () => get('/learning'),
+  getRisk:         () => get('/risk'),
   refreshLearning: () => post('/learning/refresh'),
 
   // ── Actions ─────────────────────────────────────────────

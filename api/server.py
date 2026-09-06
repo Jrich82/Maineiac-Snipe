@@ -6,6 +6,7 @@ The dashboard makes HTTP requests here to get live data and send commands.
 
 Endpoints:
   GET  /status          → bot status, P&L, trade count, paper vs live
+  GET  /risk            → risk governor: drawdown, streak, size, cooldown
   GET  /tokens          → live pump.fun token feed
   GET  /positions       → open positions
   GET  /logs            → activity log
@@ -220,6 +221,17 @@ def get_alpha():
 
 
 
+@app.get("/risk")
+@app.get("/stats/risk")
+def get_risk():
+    """
+    Risk governor state: drawdown, loss streak, size multiplier,
+    effective max open positions, auto-snipe pause / cooldown.
+    """
+    from bot.risk_governor import get_state
+    return get_state()
+
+
 @app.get("/learning")
 @app.get("/stats/learning")
 def get_learning():
@@ -235,9 +247,15 @@ def get_learning():
 
 @app.post("/learning/refresh")
 def refresh_learning():
-    """Force a learner recompute from the current trade window."""
+    """Force a learner recompute from the current trade window (+ risk governor)."""
     from bot.learner import update_from_history
-    return update_from_history()
+    result = update_from_history()
+    try:
+        from bot.risk_governor import get_state
+        result["risk_governor"] = get_state()
+    except Exception as e:
+        result["risk_governor"] = {"ok": False, "error": str(e)}
+    return result
 
 
 class SimReplayRequest(BaseModel):

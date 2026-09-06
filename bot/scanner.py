@@ -112,18 +112,27 @@ async def handle_token(msg: dict, ws, snipe_callback):
     # Auto-snipe only when enabled, score high enough, AND bot is active
     # gate uses optional capped learning auto-apply (never rewrites .env)
     # Toxic-source cooldown pauses auto-entries for this source
+        # Toxic-source cooldown + risk governor (drawdown / streak)
     try:
         from bot.learner import should_allow_auto_entry
         _allow = should_allow_auto_entry(token.get("source"))
     except Exception:
         _allow = True
+    _gov_allow, _gov_reason, _ = (True, "ok", 1.0)
+    try:
+        from bot.risk_governor import check_before_buy
+        _gov_allow, _gov_reason, _ = check_before_buy(auto=True)
+    except Exception:
+        pass
     if not _allow:
         print(f"[SCANNER] Auto-snipe paused — source {token.get('source')} on learning cooldown")
+    elif not _gov_allow:
+        print(f"[SCANNER] Auto-snipe paused — risk governor: {_gov_reason}")
     elif AUTO_SNIPE and score >= gate and snipe_callback:
         if not state.is_active():
-            print(f"[SCANNER] ⏸ Bot paused — skipping auto-snipe of {token['symbol']}")
+            print(f"[SCANNER] Bot paused — skipping auto-snipe of {token['symbol']}")
             return
-        print(f"[SCANNER] ⚡ Auto-sniping {token['symbol']} (score {score})")
+        print(f"[SCANNER] Auto-sniping {token['symbol']} (score {score})")
         await snipe_callback(token)
 
 

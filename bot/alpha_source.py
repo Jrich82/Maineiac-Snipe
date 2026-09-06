@@ -639,13 +639,21 @@ async def process_alpha_items(
             _allow = should_allow_auto_entry(token.get("source"))
         except Exception:
             _allow = True
+        _gov_allow, _gov_reason, _ = (True, "ok", 1.0)
+        try:
+            from bot.risk_governor import check_before_buy
+            _gov_allow, _gov_reason, _ = check_before_buy(auto=True)
+        except Exception:
+            pass
         if not _allow:
             print(f"[ALPHA] Auto-snipe paused — source {token.get('source')} on learning cooldown")
+        elif not _gov_allow:
+            print(f"[ALPHA] Auto-snipe paused — risk governor: {_gov_reason}")
         elif AUTO_SNIPE and score >= gate and snipe_callback:
             if not state.is_active():
-                print(f"[ALPHA] ⏸ Bot paused — skipping auto-snipe of {token['symbol']}")
+                print(f"[ALPHA] Bot paused — skipping auto-snipe of {token['symbol']}")
                 continue
-            print(f"[ALPHA] ⚡ Auto-sniping {token['symbol']} (score {score})")
+            print(f"[ALPHA] Auto-sniping {token['symbol']} (score {score})")
             result = await snipe_callback(token)
             if result:
                 stats["sniped"] += 1
