@@ -129,7 +129,7 @@ Pull Solana candidates from **maineiac-alpha** (separate service on port 3005).
 - alse = scanner + copy trade only (default)
 - 	rue = also poll alpha /new-tokens, /trending, /feed
 - Set ALPHA_BASE_URL if alpha is not on localhost:3005
-- ALPHA_MIN_SCORE uses alpha's 1–10 scale (default 6.0). Items below this are skipped (not mint-parse failures). DexScreener profile boosts often score ~1–2.5, so expect 0 candidates until alpha scores Solana ≥ this gate.
+- ALPHA_MIN_SCORE uses alpha's 1-10 scale (default **2.0**). Items below this are skipped (not mint-parse failures). The old default of 6.0 was too high for the current alpha scorer — live Solana signals often score ~1.0–2.5 and produced 0 candidates. Raise ALPHA_MIN_SCORE (e.g. 4–6) to be stricter.
 - ALPHA_SCORE_BOOST multiplies alpha score into the 0–100 filter score
 
 **Mint extraction** (ot/alpha_source.py): alpha items rarely include a top-level mint. We parse DexScreener /solana/<addr>, GeckoTerminal /solana/tokens/<mint> and /pools/<pair>, pump.fun, Birdeye, Solscan, and CA: in summaries. Token mints are preferred over pool/pair addresses; Gecko pool URLs are resolved to the base mint via DexScreener's public API. DexScreener lowercases path segments — we canonicalize casing before sniping.
