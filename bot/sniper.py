@@ -84,6 +84,14 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
             "address": address, "symbol": symbol, "name": token.get("name", symbol),
             "amount_sol": buy_sol, "tokens_out": 1_000_000, "entry_price": buy_sol / 1_000_000,
             "tx_sig": "devnet_simulated", "score": token.get("score", 0), "paper": False,
+            "source": token.get("source", "pump.fun"),
+            "alpha_score": token.get("alpha_score"),
+            "market_cap": token.get("market_cap", 0),
+            "holders": token.get("holders", 0),
+            "buy_tax": token.get("buy_tax", 0),
+            "sell_tax": token.get("sell_tax", 0),
+            "lp_locked": bool(token.get("lp_locked")),
+            "filter_score": token.get("filter_score", token.get("score", 0)),
         }
         _sniped.add(address)
         state.add_position(position)
@@ -157,6 +165,14 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
             "tx_sig":      tx_sig,
             "score":       token.get("score", 0),
             "paper":       False,
+            "source":      token.get("source", "pump.fun"),
+            "alpha_score": token.get("alpha_score"),
+            "market_cap":  token.get("market_cap", 0),
+            "holders":     token.get("holders", 0),
+            "buy_tax":     token.get("buy_tax", 0),
+            "sell_tax":    token.get("sell_tax", 0),
+            "lp_locked":   bool(token.get("lp_locked")),
+            "filter_score": token.get("filter_score", token.get("score", 0)),
         }
 
         _sniped.add(address)

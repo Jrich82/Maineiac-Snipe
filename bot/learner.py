@@ -1,0 +1,428 @@
+﻿"""
+learner.py — Continuous learning from closed trade history
+
+Interpretable v1 (no ML frameworks):
+  - Aggregates win rate / expectancy by source and score buckets
+  - Updates soft source score adjustments (boost/penalty in filter points)
+  - Exposes recommendations for MIN_SCORE / ALPHA_MIN_SCORE
+  - Cold-start safe: fewer than LEARNING_MIN_TRADES → keep config defaults
+
+Soft adjustments are applied at scoring time (see apply_source_adjustment).
+They never rewrite .env — recommendations are API-only for human review.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from datetime import datetime, timedelta
+from typing import Any
+
+from bot.config import (
+    LEARNING_ENABLED,
+    LEARNING_MIN_TRADES,
+    LEARNING_WINDOW,
+    LEARNING_WINDOW_DAYS,
+    LEARNING_MAX_SOFT_ADJUST,
+    MIN_SCORE,
+    ALPHA_MIN_SCORE,
+)
+
+
+# Normalize known source labels
+_SOURCE_ALIASES = {
+    "pump.fun": "pump",
+    "pump": "pump",
+    "maineiac-alpha": "alpha",
+    "alpha": "alpha",
+    "copy": "copy",
+    "manual": "manual",
+    "unknown": "unknown",
+}
+
+
+def normalize_source(source: str | None) -> str:
+    raw = (source or "unknown").strip().lower()
+    return _SOURCE_ALIASES.get(raw, raw or "unknown")
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00").replace("+00:00", ""))
+    except Exception:
+        try:
+            return datetime.fromisoformat(ts[:19])
+        except Exception:
+            return None
+
+
+def _filter_window(rows: list[dict]) -> list[dict]:
+    """Apply rolling window: last LEARNING_WINDOW trades AND within LEARNING_WINDOW_DAYS."""
+    if not rows:
+        return []
+    cutoff = datetime.utcnow() - timedelta(days=max(1, LEARNING_WINDOW_DAYS))
+    filtered = []
+    for r in rows:
+        closed = _parse_iso(r.get("closed_at"))
+        if closed is not None and closed < cutoff:
+            continue
+        filtered.append(r)
+    return filtered[: max(1, LEARNING_WINDOW)]
+
+
+def _stats_for(rows: list[dict]) -> dict[str, Any]:
+    n = len(rows)
+    if n == 0:
+        return {
+            "trades": 0,
+            "wins": 0,
+            "losses": 0,
+            "win_rate": 0.0,
+            "expectancy_sol": 0.0,
+            "avg_pnl_pct": 0.0,
+            "total_pnl_sol": 0.0,
+        }
+    wins = sum(1 for r in rows if r.get("is_win") or (r.get("pnl_sol") or 0) > 0)
+    losses = n - wins
+    total_pnl = sum(float(r.get("pnl_sol") or 0) for r in rows)
+    avg_pct = sum(float(r.get("pnl_pct") or 0) for r in rows) / n
+    return {
+        "trades": n,
+        "wins": wins,
+        "losses": losses,
+        "win_rate": round(wins / n * 100.0, 1),
+        "expectancy_sol": round(total_pnl / n, 6),
+        "avg_pnl_pct": round(avg_pct, 2),
+        "total_pnl_sol": round(total_pnl, 6),
+    }
+
+
+def _score_bucket(score: float) -> str:
+    s = float(score or 0)
+    if s < 50:
+        return "0-49"
+    if s < 65:
+        return "50-64"
+    if s < 75:
+        return "65-74"
+    if s < 85:
+        return "75-84"
+    return "85-100"
+
+
+def update_from_history() -> dict[str, Any]:
+    """
+    Recompute weights + recommendations from the rolling closed-trade window.
+    Safe on cold start / empty DB. Never raises to callers (returns status dict).
+    """
+    try:
+        return _update_from_history_inner()
+    except Exception as e:
+        return {
+            "ok": False,
+            "error": str(e),
+            "enabled": LEARNING_ENABLED,
+            "sample_size": 0,
+            "cold_start": True,
+        }
+
+
+def _update_from_history_inner() -> dict[str, Any]:
+    from bot import database as db
+
+    if not LEARNING_ENABLED:
+        return {
+            "ok": True,
+            "enabled": False,
+            "sample_size": 0,
+            "cold_start": True,
+            "message": "Learning disabled (LEARNING_ENABLED=false)",
+        }
+
+    # Fetch more than window so day filter can shrink
+    raw = db.get_joined_closed_trades(limit=max(LEARNING_WINDOW * 3, 200))
+    rows = _filter_window(raw)
+    sample = len(rows)
+    cold = sample < LEARNING_MIN_TRADES
+
+    by_source: dict[str, list] = defaultdict(list)
+    by_bucket: dict[str, list] = defaultdict(list)
+    for r in rows:
+        src = normalize_source(r.get("source"))
+        by_source[src].append(r)
+        by_bucket[_score_bucket(r.get("filter_score"))].append(r)
+
+    overall = _stats_for(rows)
+    per_source = {s: _stats_for(rs) for s, rs in sorted(by_source.items())}
+    per_bucket = {b: _stats_for(rs) for b, rs in sorted(by_bucket.items())}
+
+    # Soft source adjustments: relative to overall expectancy
+    # Positive expectancy sources get a small boost; losers get a penalty.
+    max_adj = abs(float(LEARNING_MAX_SOFT_ADJUST))
+    source_adjustments: dict[str, float] = {}
+    baseline = overall["expectancy_sol"] if sample else 0.0
+
+    for src, st in per_source.items():
+        if cold or st["trades"] < max(3, LEARNING_MIN_TRADES // 3):
+            source_adjustments[src] = 0.0
+            continue
+        # Map expectancy delta → soft points (scale ~0.05 SOL ≈ 1 point)
+        delta = st["expectancy_sol"] - baseline
+        # Also nudge by win-rate vs overall
+        wr_delta = (st["win_rate"] - overall["win_rate"]) / 100.0
+        raw_adj = (delta / 0.05) + (wr_delta * 4.0)
+        adj = max(-max_adj, min(max_adj, round(raw_adj, 2)))
+        source_adjustments[src] = adj
+
+    # Ensure known sources exist
+    for src in ("pump", "alpha", "copy", "manual"):
+        source_adjustments.setdefault(src, 0.0)
+
+    recommendations = _build_recommendations(per_source, per_bucket, overall, cold)
+
+    # Persist weights (never overwrite .env)
+    now_meta = json.dumps({
+        "sample_size": sample,
+        "cold_start": cold,
+        "overall_expectancy": overall["expectancy_sol"],
+    })
+    for src, adj in source_adjustments.items():
+        db.upsert_learned_weight(f"source_adj:{src}", adj, meta=now_meta)
+
+    db.upsert_learned_weight(
+        "rec_min_score",
+        float(recommendations["min_score"]),
+        meta=now_meta,
+    )
+    db.upsert_learned_weight(
+        "rec_alpha_min_score",
+        float(recommendations["alpha_min_score"]),
+        meta=now_meta,
+    )
+    db.upsert_learned_weight("sample_size", float(sample), meta=now_meta)
+
+    return {
+        "ok": True,
+        "enabled": True,
+        "sample_size": sample,
+        "cold_start": cold,
+        "min_trades": LEARNING_MIN_TRADES,
+        "window": LEARNING_WINDOW,
+        "window_days": LEARNING_WINDOW_DAYS,
+        "overall": overall,
+        "per_source": per_source,
+        "per_score_bucket": per_bucket,
+        "source_adjustments": source_adjustments,
+        "recommendations": recommendations,
+        "updated_at": datetime.utcnow().isoformat(),
+    }
+
+
+def _build_recommendations(
+    per_source: dict,
+    per_bucket: dict,
+    overall: dict,
+    cold: bool,
+) -> dict[str, Any]:
+    """Recommend thresholds from score-bucket expectancy. Does not apply them."""
+    rec_min = int(MIN_SCORE)
+    rec_alpha = float(ALPHA_MIN_SCORE)
+    notes = []
+
+    if cold:
+        notes.append(
+            f"Cold start: need {LEARNING_MIN_TRADES} closed trades "
+            f"(have {overall.get('trades', 0)}). Using config defaults."
+        )
+        return {
+            "min_score": rec_min,
+            "alpha_min_score": rec_alpha,
+            "notes": notes,
+            "applied_soft_adjustments": True,
+            "rewrites_env": False,
+        }
+
+    # Prefer the lowest bucket with non-negative expectancy and >= 3 trades
+    bucket_order = ["50-64", "65-74", "75-84", "85-100", "0-49"]
+    floor_map = {"0-49": 50, "50-64": 55, "65-74": 65, "75-84": 75, "85-100": 85}
+    chosen = None
+    for b in bucket_order:
+        st = per_bucket.get(b)
+        if not st or st["trades"] < 3:
+            continue
+        if st["expectancy_sol"] >= 0 and st["win_rate"] >= 40:
+            chosen = b
+            break
+    if chosen:
+        rec_min = floor_map.get(chosen, int(MIN_SCORE))
+        notes.append(
+            f"Score bucket {chosen} looks viable "
+            f"(expectancy {per_bucket[chosen]['expectancy_sol']:+.4f} SOL) "
+            f"→ recommend MIN_SCORE={rec_min}."
+        )
+    else:
+        notes.append("No clear winning score bucket yet — keep current MIN_SCORE.")
+
+    # Alpha: if alpha source underperforms badly, suggest raising gate
+    alpha = per_source.get("alpha")
+    if alpha and alpha["trades"] >= 3:
+        if alpha["expectancy_sol"] < 0 and alpha["win_rate"] < 40:
+            rec_alpha = min(10.0, max(float(ALPHA_MIN_SCORE), float(ALPHA_MIN_SCORE) + 0.5))
+            notes.append(
+                f"Alpha source weak (WR {alpha['win_rate']}%) "
+                f"→ recommend ALPHA_MIN_SCORE={rec_alpha}."
+            )
+        elif alpha["expectancy_sol"] > 0 and alpha["win_rate"] >= 50:
+            rec_alpha = max(1.0, min(float(ALPHA_MIN_SCORE), float(ALPHA_MIN_SCORE)))
+            notes.append("Alpha source healthy — keep / slightly ease ALPHA_MIN_SCORE.")
+
+    notes.append(
+        "Soft source boosts/penalties are applied at scoring time; "
+        "threshold recommendations are advisory only (not written to .env)."
+    )
+    return {
+        "min_score": rec_min,
+        "alpha_min_score": rec_alpha,
+        "notes": notes,
+        "applied_soft_adjustments": True,
+        "rewrites_env": False,
+    }
+
+
+def get_source_adjustment(source: str | None) -> float:
+    """Soft filter-score points for a source. 0 on cold start / disabled / error."""
+    if not LEARNING_ENABLED:
+        return 0.0
+    try:
+        from bot import database as db
+        key = f"source_adj:{normalize_source(source)}"
+        adj = db.get_learned_weight(key, 0.0)
+        max_adj = abs(float(LEARNING_MAX_SOFT_ADJUST))
+        return max(-max_adj, min(max_adj, float(adj)))
+    except Exception:
+        return 0.0
+
+
+def apply_source_adjustment(score: int | float, source: str | None) -> int:
+    """
+    Apply soft learned boost/penalty to a filter score (0-100).
+    Documented behavior: does NOT change MIN_SCORE env; only nudges the score
+    used for auto-snipe gating and display.
+    """
+    try:
+        base = float(score or 0)
+        adj = get_source_adjustment(source)
+        return int(max(0, min(100, round(base + adj))))
+    except Exception:
+        return int(score or 0)
+
+
+def get_learning_summary() -> dict[str, Any]:
+    """API payload: summary, per-source stats, weights, recommendations."""
+    try:
+        result = update_from_history()
+        from bot import database as db
+        weights = db.get_all_learned_weights()
+        result["weights"] = {
+            k: v["value"] for k, v in weights.items()
+        }
+        result["disclaimer"] = (
+            "Not financial advice. Learned weights need adequate sample size "
+            "and can overfit noise. Soft adjustments are capped; "
+            "threshold recommendations never rewrite .env automatically."
+        )
+        return result
+    except Exception as e:
+        return {
+            "ok": False,
+            "enabled": LEARNING_ENABLED,
+            "error": str(e),
+            "cold_start": True,
+            "sample_size": 0,
+            "disclaimer": "Not financial advice.",
+        }
+
+
+def on_trade_closed() -> None:
+    """Hook after each closed trade — refresh weights. Never raises."""
+    if not LEARNING_ENABLED:
+        return
+    try:
+        update_from_history()
+    except Exception:
+        pass
+
+
+def record_entry_from_position(position: dict) -> int | None:
+    """Save trade_features from an opened position dict. Returns feature id."""
+    if not LEARNING_ENABLED:
+        return None
+    try:
+        from bot import database as db
+        from bot.config import is_paper_mode
+
+        mode = "paper" if position.get("paper", is_paper_mode()) else "live"
+        alpha = position.get("alpha_score")
+        return db.save_trade_features(
+            token_address=position["address"],
+            symbol=position.get("symbol", ""),
+            source=normalize_source(position.get("source")),
+            filter_score=float(position.get("score") or position.get("filter_score") or 0),
+            alpha_score=None if alpha is None else float(alpha),
+            market_cap=float(position.get("market_cap") or 0),
+            holders=int(position.get("holders") or 0),
+            buy_tax=float(position.get("buy_tax") or 0),
+            sell_tax=float(position.get("sell_tax") or 0),
+            lp_locked=bool(position.get("lp_locked")),
+            buy_size_sol=float(position.get("amount_sol") or 0),
+            mode=mode,
+            opened_at=position.get("created_at"),
+        )
+    except Exception:
+        return None
+
+
+def record_exit_from_sell(
+    token_address: str,
+    symbol: str = "",
+    pnl_sol: float = 0,
+    pnl_pct: float = 0,
+    exit_reason: str = "",
+    trade_sell_id: int | None = None,
+) -> None:
+    """
+    Match an open feature to this sell, store outcome, refresh learner.
+    Called from database.save_trade on SELL — avoids touching trader.py.
+    """
+    if not LEARNING_ENABLED:
+        return
+    try:
+        from bot import database as db
+
+        feat = db.find_open_feature(token_address)
+        if not feat:
+            # No entry features (legacy trade) — skip quietly
+            return
+
+        opened = _parse_iso(feat.get("opened_at"))
+        hold = 0.0
+        if opened:
+            hold = max(0.0, (datetime.utcnow() - opened).total_seconds())
+
+        is_win = float(pnl_sol or 0) > 0
+        db.save_trade_outcome(
+            feature_id=int(feat["id"]),
+            token_address=token_address,
+            symbol=symbol or feat.get("symbol") or "",
+            pnl_sol=float(pnl_sol or 0),
+            pnl_pct=float(pnl_pct or 0),
+            hold_seconds=hold,
+            exit_reason=exit_reason or "",
+            is_win=is_win,
+            trade_sell_id=trade_sell_id,
+        )
+        on_trade_closed()
+    except Exception:
+        pass

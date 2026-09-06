@@ -106,6 +106,59 @@ def init_db():
         )
     """)
 
+
+    # ── Learning: entry features, exit outcomes, adaptive weights ──
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS trade_features (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token_address TEXT NOT NULL,
+            symbol TEXT DEFAULT '',
+            source TEXT DEFAULT 'unknown',
+            filter_score REAL DEFAULT 0,
+            alpha_score REAL,
+            market_cap REAL DEFAULT 0,
+            holders INTEGER DEFAULT 0,
+            buy_tax REAL DEFAULT 0,
+            sell_tax REAL DEFAULT 0,
+            lp_locked INTEGER DEFAULT 0,
+            buy_size_sol REAL DEFAULT 0,
+            mode TEXT DEFAULT 'paper',
+            opened_at TEXT NOT NULL,
+            closed INTEGER DEFAULT 0,
+            trade_buy_id INTEGER
+        )
+    """)
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_trade_features_open
+        ON trade_features(token_address, closed)
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS trade_outcomes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            feature_id INTEGER NOT NULL,
+            token_address TEXT NOT NULL,
+            symbol TEXT DEFAULT '',
+            pnl_sol REAL DEFAULT 0,
+            pnl_pct REAL DEFAULT 0,
+            hold_seconds REAL DEFAULT 0,
+            exit_reason TEXT DEFAULT '',
+            is_win INTEGER DEFAULT 0,
+            closed_at TEXT NOT NULL,
+            trade_sell_id INTEGER,
+            FOREIGN KEY(feature_id) REFERENCES trade_features(id)
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS learned_weights (
+            key TEXT PRIMARY KEY,
+            value REAL NOT NULL,
+            updated_at TEXT NOT NULL,
+            meta TEXT DEFAULT ''
+        )
+    """)
+
     conn.commit()
     conn.close()
     print("[DATABASE] ✅ Database initialized at", DB_PATH)
@@ -118,10 +171,14 @@ def save_trade(
     amount_sol: float, tokens_amount: float = 0, price: float = 0,
     tx_sig: str = "", score: int = 0, reason: str = "",
     pnl_sol: float = 0, pnl_pct: float = 0, is_paper: bool = False
-):
-    """Save a completed trade (buy or sell) to history."""
+) -> int:
+    """Save a completed trade (buy or sell) to history. Returns trade id.
+
+    On SELL, also records learning outcome + refreshes adaptive weights
+    (via bot.learner) without requiring trader.py changes.
+    """
     conn = _get_connection()
-    conn.execute(
+    cur = conn.execute(
         """INSERT INTO trades
            (token_address, symbol, name, side, amount_sol, tokens_amount,
             price, tx_sig, score, reason, pnl_sol, pnl_pct, created_at, is_paper)
@@ -130,8 +187,24 @@ def save_trade(
          price, tx_sig, score, reason, pnl_sol, pnl_pct,
          datetime.utcnow().isoformat(), 1 if is_paper else 0)
     )
+    trade_id = cur.lastrowid
     conn.commit()
     conn.close()
+
+    if str(side).upper() == "SELL":
+        try:
+            from bot.learner import record_exit_from_sell
+            record_exit_from_sell(
+                token_address=token_address,
+                symbol=symbol,
+                pnl_sol=pnl_sol,
+                pnl_pct=pnl_pct,
+                exit_reason=reason,
+                trade_sell_id=trade_id,
+            )
+        except Exception:
+            pass
+    return int(trade_id)
 
 
 def get_all_trades(limit: int = 100) -> list[dict]:
@@ -359,3 +432,162 @@ def get_analytics() -> dict:
         } if worst_trade else None,
         "pnl_over_time": pnl_over_time,
     }
+
+
+# ── LEARNING / FEATURE STORE ───────────────────────────────
+
+def save_trade_features(
+    token_address: str,
+    symbol: str = "",
+    source: str = "unknown",
+    filter_score: float = 0,
+    alpha_score: float | None = None,
+    market_cap: float = 0,
+    holders: int = 0,
+    buy_tax: float = 0,
+    sell_tax: float = 0,
+    lp_locked: bool = False,
+    buy_size_sol: float = 0,
+    mode: str = "paper",
+    opened_at: str | None = None,
+    trade_buy_id: int | None = None,
+) -> int:
+    """Persist structured entry features for a newly opened trade. Returns feature id."""
+    conn = _get_connection()
+    cur = conn.execute(
+        """INSERT INTO trade_features
+           (token_address, symbol, source, filter_score, alpha_score, market_cap,
+            holders, buy_tax, sell_tax, lp_locked, buy_size_sol, mode, opened_at,
+            closed, trade_buy_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+        (
+            token_address,
+            symbol,
+            source or "unknown",
+            float(filter_score or 0),
+            None if alpha_score is None else float(alpha_score),
+            float(market_cap or 0),
+            int(holders or 0),
+            float(buy_tax or 0),
+            float(sell_tax or 0),
+            1 if lp_locked else 0,
+            float(buy_size_sol or 0),
+            mode or "paper",
+            opened_at or datetime.utcnow().isoformat(),
+            trade_buy_id,
+        ),
+    )
+    feature_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return int(feature_id)
+
+
+def find_open_feature(token_address: str) -> dict | None:
+    """Most recent open (unclosed) feature row for a token."""
+    conn = _get_connection()
+    row = conn.execute(
+        """SELECT * FROM trade_features
+           WHERE token_address = ? AND closed = 0
+           ORDER BY id DESC LIMIT 1""",
+        (token_address,),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def save_trade_outcome(
+    feature_id: int,
+    token_address: str,
+    symbol: str = "",
+    pnl_sol: float = 0,
+    pnl_pct: float = 0,
+    hold_seconds: float = 0,
+    exit_reason: str = "",
+    is_win: bool = False,
+    closed_at: str | None = None,
+    trade_sell_id: int | None = None,
+) -> int:
+    """Record exit outcome and mark the feature closed. Returns outcome id."""
+    conn = _get_connection()
+    cur = conn.execute(
+        """INSERT INTO trade_outcomes
+           (feature_id, token_address, symbol, pnl_sol, pnl_pct, hold_seconds,
+            exit_reason, is_win, closed_at, trade_sell_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            feature_id,
+            token_address,
+            symbol,
+            float(pnl_sol or 0),
+            float(pnl_pct or 0),
+            float(hold_seconds or 0),
+            exit_reason or "",
+            1 if is_win else 0,
+            closed_at or datetime.utcnow().isoformat(),
+            trade_sell_id,
+        ),
+    )
+    outcome_id = cur.lastrowid
+    conn.execute(
+        "UPDATE trade_features SET closed = 1 WHERE id = ?",
+        (feature_id,),
+    )
+    conn.commit()
+    conn.close()
+    return int(outcome_id)
+
+
+def get_joined_closed_trades(limit: int = 500) -> list[dict]:
+    """Closed trades with entry features + outcomes, newest first."""
+    conn = _get_connection()
+    rows = conn.execute(
+        """SELECT f.id AS feature_id, f.token_address, f.symbol, f.source,
+                  f.filter_score, f.alpha_score, f.market_cap, f.holders,
+                  f.buy_tax, f.sell_tax, f.lp_locked, f.buy_size_sol, f.mode,
+                  f.opened_at,
+                  o.pnl_sol, o.pnl_pct, o.hold_seconds, o.exit_reason,
+                  o.is_win, o.closed_at
+           FROM trade_outcomes o
+           JOIN trade_features f ON f.id = o.feature_id
+           ORDER BY o.id DESC
+           LIMIT ?""",
+        (limit,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def upsert_learned_weight(key: str, value: float, meta: str = ""):
+    conn = _get_connection()
+    conn.execute(
+        """INSERT OR REPLACE INTO learned_weights (key, value, updated_at, meta)
+           VALUES (?, ?, ?, ?)""",
+        (key, float(value), datetime.utcnow().isoformat(), meta or ""),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_all_learned_weights() -> dict[str, dict]:
+    conn = _get_connection()
+    rows = conn.execute("SELECT * FROM learned_weights").fetchall()
+    conn.close()
+    out = {}
+    for r in rows:
+        out[r["key"]] = {
+            "value": r["value"],
+            "updated_at": r["updated_at"],
+            "meta": r["meta"] or "",
+        }
+    return out
+
+
+def get_learned_weight(key: str, default: float = 0.0) -> float:
+    conn = _get_connection()
+    row = conn.execute(
+        "SELECT value FROM learned_weights WHERE key = ?", (key,)
+    ).fetchone()
+    conn.close()
+    return float(row["value"]) if row else default
+

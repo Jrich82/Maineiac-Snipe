@@ -394,6 +394,37 @@ If either is wrong/missing, the bot stays in paper mode.
 python -m unittest tests.test_paper_broker -v
 ```
 
+
+
+## PART 9b — CONTINUOUS LEARNING
+
+Maineiac-Snipe can improve filter behavior from its own trade history (paper + live).
+
+### How it works
+1. On each **open**, structured features are stored (	rade_features).
+2. On each **close** (TP/SL/manual), outcomes are stored (	rade_outcomes) and weights refresh.
+3. Soft **source adjustments** nudge the filter score used for auto-snipe (pump / alpha / copy / manual).
+4. GET /learning exposes stats + recommended MIN_SCORE / ALPHA_MIN_SCORE — you apply those manually if you want.
+
+### Limits
+- Not financial advice. Small samples overfit noise.
+- Cold start: until LEARNING_MIN_TRADES closed trades, adjustments stay at 0 and defaults remain.
+- .env thresholds are never auto-rewritten.
+
+### Config
+`
+LEARNING_ENABLED=true
+LEARNING_MIN_TRADES=10
+LEARNING_WINDOW=100
+LEARNING_WINDOW_DAYS=30
+LEARNING_MAX_SOFT_ADJUST=8
+`
+
+### Tests
+`powershell
+python -m unittest tests.test_learner -v
+`
+
 ## PART 10 — WHAT WE BUILD NEXT
 
 Here's the roadmap for what's coming:

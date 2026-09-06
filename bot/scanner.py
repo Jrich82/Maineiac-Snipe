@@ -81,6 +81,16 @@ async def handle_token(msg: dict, ws, snipe_callback):
     }
 
     score, reasons = score_token(token)
+    token["filter_score"] = score
+    # Soft learned boost/penalty by source (does not rewrite .env)
+    try:
+        from bot.learner import apply_source_adjustment, get_source_adjustment
+        adj = get_source_adjustment(token.get("source"))
+        score = apply_source_adjustment(score, token.get("source"))
+        if adj:
+            reasons = list(reasons) + [f"learn {adj:+.1f}"]
+    except Exception:
+        pass
     token["score"] = score
     token["score_reasons"] = reasons
 

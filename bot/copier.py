@@ -97,7 +97,7 @@ async def handle_wallet_tx(msg: dict, snipe_callback):
 
     await asyncio.sleep(COPY_DELAY_SECONDS)
 
-    token = {"address": token_address, "symbol": "COPY", "name": "Copy Trade"}
+    token = {"address": token_address, "symbol": "COPY", "name": "Copy Trade", "source": "copy", "score": 70}
 
     if is_honeypot(token):
         state.log("WARN", f"Copy trade target failed honeypot check — skipping")

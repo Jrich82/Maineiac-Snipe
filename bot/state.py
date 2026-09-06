@@ -95,6 +95,13 @@ def add_position(position: dict):
         is_paper=bool(position.get("paper")),
     )
 
+    # Persist structured entry features for the learning loop
+    try:
+        from bot.learner import record_entry_from_position
+        record_entry_from_position(position)
+    except Exception:
+        pass
+
     mode = "PAPER" if position.get("paper") else "LIVE"
     log("BUY", f"[{mode}] {position['symbol']} — {position['amount_sol']} SOL @ {position['entry_price']:.8f}")
 
