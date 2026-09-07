@@ -1,6 +1,40 @@
 # 🚀 Maineiac Snipe — Solana Trading Bot
 
-A fast, automated Solana memecoin sniper bot with real-time scanner, safety scoring, copy trading, Telegram alerts, and a sleek dashboard.
+A Solana memecoin trading bot with a pump.fun scanner, paper trading, hard loss caps, an on-chain-confirmed live path, a decision journal, and a React dashboard. It is also the subject of a five-agent code review whose findings and fixes are tracked in [`REVIEW.md`](REVIEW.md).
+
+## Status
+
+Honest state of the repo as of the merge of [PR #11](https://github.com/Jrich82/Maineiac-Snipe/pull/11) (2026-09-07). Read this before the feature table below.
+
+**Works, and is covered by offline tests (123 tests, run in GitHub Actions on every push)**
+
+- Paper trading with the dual live gate (`PAPER_MODE=false` **and** `CONFIRM_LIVE=YES` are both required for real funds). Paper refuses to buy or sell when Jupiter has no route instead of inventing a fill.
+- Hard loss caps on every buy from every source: per-buy, total exposure, and daily realized loss. They cannot be disabled by env.
+- API request gate: Host allow-list, JSON-only mutations, bearer token on every POST/DELETE. The form-post CSRF and DNS-rebinding paths found in the review are closed.
+- Journal: one `decisions` row per candidate seen (bought or not) with the raw PumpPortal fields, plus the bonding-curve price at +30s, +1m, +5m, +15m, +60m for every tracked candidate. `python -m bot.journal --summary` gives the base rate any entry rule must beat.
+- Live execution lifecycle `pending → sent → open`: the position row is written before the broadcast, confirmed via `getSignatureStatuses`, filled from the transaction's balance changes, and a reconciler finishes anything left in flight. Sells follow the same path. Exactly one seller can claim a position; a position is sold only in the mode it was opened in; the dedup set survives restarts.
+- Persistence, learner, risk governor, Telegram digest, alpha URL parsing, and analytics, with sim-replay rows excluded from all of them unless `LEARNING_INCLUDE_SIM=true`.
+
+**Fixed in PR #11 (previously would have lost money)**
+
+- Live entry price was stored in lamports per raw unit while the trader priced in SOL per raw unit; every live position read −100% on its first tick and stop-lossed at full slippage. Now one formula for all modes, plus a first-tick sanity guard.
+- `solana-py` 0.40 moved `TxOpts`, so a fresh install could not send any live transaction. Live sends now use plain JSON-RPC.
+- Concurrent stop-loss and dashboard Close could sell the same position twice and double-book PnL.
+- The paper broker's fallback fill (1e6 tokens/SOL when no route) produced deterministic −100% outcomes that fed the learner.
+- Two money-moving endpoints were reachable by a cross-origin form post; `POST /snipe` accepted any amount.
+
+**Known not working or unverified. Do not rely on these.**
+
+- **Pump.fun auto-snipe cannot fire.** The scorer reads `holderCount`, `lpLocked`, `buyTax`, `sellTax`, which PumpPortal's `newToken` payload does not contain, so every pump.fun token scores exactly 30 against `MIN_SCORE=65`. The "0% tax" bonus is awarded for missing data on a venue with no tax mechanism. Rebuilding scoring on fields that exist (`initialBuy` share of curve, creator history, `vSolInBondingCurve`, socials in metadata) is pending the journal data.
+- **Copy trading cannot fire.** The copier reads `accountKeys` from a `logsNotification` that does not carry it and looks for `outputMint` in program logs where it does not appear. If those two parses were fixed without a per-wallet budget it would blind-buy 0.5 SOL on every swap, sells included, of a watched wallet. Leave it off.
+- **Alpha auto-snipe is unreachable at default thresholds** (alpha candidates score about 20 plus `alpha_score × 5`).
+- **The live path has not been run against mainnet.** Every live-path test runs against fakes. Test it with a tiny amount first.
+- **The bonding-curve account decoding has not been checked against a live account.** Spot-check one `candidate_path` row against Solscan on the first run.
+- Jupiter's keyless tier is throttled to 0.5 requests/second; five open positions polled every 10 seconds saturate it. `JUPITER_API_KEY` is not wired yet. `/swap/v1` is marked unmaintained by Jupiter.
+- `market_cap` is `marketCapSol × 150` (hard-coded SOL price). `curve_pct` on the token dict is a raw token count, not a percentage.
+- Learner recommendations, per-wallet adjustments, and hour/day-of-week buckets fit noise at their current sample floors; treat `GET /learning` as descriptive, not prescriptive.
+
+**Recommended way to run it today:** paper mode, `AUTO_SNIPE=false`, for two to four weeks, then read `python -m bot.journal --summary` and decide with data whether to rebuild the entry around the Pump program or repurpose the stack (see `REVIEW.md` §3.1 and §3.2, Action 5).
 
 ## Features
 
@@ -9,15 +43,18 @@ A fast, automated Solana memecoin sniper bot with real-time scanner, safety scor
 | 📄 **Paper Trading** | Simulated buys/sells with Jupiter quotes — default ON, no PRIVATE_KEY needed |
 | **Confirmed Execution** | Live buys/sells are confirmed on-chain and filled from the transaction, with a reconciler for anything left in flight |
 | 🔍 **Pump.fun Scanner** | Real-time new token detection via WebSocket |
-| 📊 **Smart Scoring** | 0-100 safety score with holder concentration, deployer history, token age |
-| ⚡ **Auto Sniper** | Buys via Jupiter swap when score threshold is met |
+| 📊 **Scoring** | 0-100 score. **Currently fed no real safety data from pump.fun** (see Status); every pump.fun token scores 30 |
+| ⚡ **Auto Sniper** | Buys via Jupiter swap when score ≥ `MIN_SCORE`. **Cannot trigger from pump.fun at defaults** (see Status); manual and alpha paths work |
 | 🎯 **Auto TP/SL** | Take profit and stop loss watcher with auto-sell |
-| 👁 **Copy Trading** | Mirror trades from wallets you choose |
+| 👁 **Copy Trading** | Mirror trades from wallets you choose. **Non-functional** (parsing bugs, see Status); leave wallets unwatched |
 | 📱 **Telegram Alerts** | Real-time notifications for snipes, sells, and high-score tokens |
 | 💾 **SQLite Persistence** | Positions and trade history survive bot restarts |
 | 📈 **Analytics** | Win rate, avg profit, best/worst trade, PnL over time |
-| **Continuous Learning** | Soft source score boosts from closed-trade outcomes + /learning recommendations |
-| **Paper Replay Sim** | Seed learning with synthetic/fixture closed trades before live hours (`python -m bot.sim_replay`) |
+| **Continuous Learning** | Soft source score boosts from closed-trade outcomes + /learning recommendations (descriptive at current sample sizes) |
+| **Hard Loss Limits** | Per-buy, total exposure, and daily loss caps on every entry path; cannot be disabled |
+| **Journal** | Every candidate seen, bought or not, plus its forward price path from the bonding curve |
+| **API Gate** | Host allow-list, JSON-only mutations, bearer token on every POST/DELETE |
+| **Paper Replay Sim** | Synthetic closed trades as test fixtures (`python -m bot.sim_replay`). Excluded from learning unless `LEARNING_INCLUDE_SIM=true` |
 | 🖥 **Live Dashboard** | React UI with auto-refresh, filters, and manual controls |
 
 ## File Structure
@@ -38,10 +75,19 @@ maineiac-snipe/
 │   ├── state.py          ← Shared state with SQLite persistence
 │   ├── learner.py        ← Continuous learning from trade history
 │   ├── sim_replay.py     ← Paper replay harness to seed learning
-│   ├── database.py       ← SQLite storage for trades, positions, wallets
+│   ├── database.py       ← SQLite storage for trades, positions, wallets, decisions
+│   ├── limits.py         ← Hard loss caps (per-buy, exposure, daily loss)
+│   ├── journal.py        ← Decision record + forward price path + summary CLI
+│   ├── settlement.py     ← Live tx send / confirm / fill readback / reconciler
+│   ├── risk_governor.py  ← Drawdown / loss-streak brake on auto entries
+│   ├── digest.py         ← Periodic Telegram learning digest
 │   └── notifications.py  ← Telegram notification system
 ├── api/
-│   └── server.py         ← FastAPI server (REST API + background tasks)
+│   ├── server.py         ← FastAPI server (REST API + background tasks)
+│   └── security.py       ← Request gate (host, JSON-only, bearer token)
+├── tests/                ← 123 offline tests (run: python -m unittest discover -s tests)
+├── review/agents/        ← Five panel reports behind REVIEW.md
+├── .github/workflows/    ← CI: runs the test suite on every push
 ├── fixtures/
 │   └── sim_fixtures.json ← Optional paper-replay candidate fixtures
 ├── dashboard/
