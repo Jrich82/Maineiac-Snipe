@@ -8,6 +8,9 @@ Endpoints:
   GET  /status          → bot status, P&L, trade count, paper vs live
   GET  /risk            → risk governor: drawdown, streak, size, cooldown
   GET  /limits          → hard caps: per-buy, total exposure, daily loss
+  GET  /decisions       → journal: every candidate seen, with decision + raw fields
+  GET  /decisions/{id}  → one decision + its forward price path
+  GET  /journal/summary → base rate: price(t)/price(0) distribution per checkpoint
   GET  /tokens          → live pump.fun token feed
   GET  /positions       → open positions
   GET  /logs            → activity log
@@ -70,6 +73,9 @@ async def lifespan(app: FastAPI):
 
     asyncio.create_task(run_digest_loop())
     state.log("INFO", "Learning digest loop task started")
+
+    from bot.journal import run_path_logger
+    asyncio.create_task(run_path_logger())
 
     from bot.limits import get_state as _limits_state
     _lim = _limits_state()
@@ -286,6 +292,31 @@ def get_limits():
     """Hard loss caps and current headroom (per-buy, total exposure, daily loss)."""
     from bot.limits import get_state
     return get_state()
+
+
+@app.get("/decisions")
+def list_decisions(limit: int = 100, mint: str | None = None, decision: str | None = None):
+    """Journal: recent candidates (bought or not) with score arithmetic, decision, raw PumpPortal fields."""
+    from bot.database import get_decisions
+    return get_decisions(limit=min(max(1, limit), 2000), mint=mint, decision=decision)
+
+
+@app.get("/decisions/{decision_id}")
+def get_decision_detail(decision_id: str):
+    """One decision row plus its candidate_path checkpoints."""
+    from bot.database import get_decision, get_path
+    row = get_decision(decision_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="decision not found")
+    row["path"] = get_path(decision_id)
+    return row
+
+
+@app.get("/journal/summary")
+def journal_summary(hours: float | None = None):
+    """Unconditional path distribution: what fraction of launches reach 1.5x/2x/2.35x or fall to 0.5x by each checkpoint."""
+    from bot.journal import summarize
+    return summarize(since_hours=hours)
 
 
 @app.get("/learning")

@@ -23,6 +23,7 @@ from bot.filters import is_honeypot
 from bot.paper_broker import compute_entry_price
 from bot import state
 from bot.notifications import notify_snipe
+from bot import journal
 
 # Tracks tokens we've already sniped this session (avoid double-buying)
 _sniped = set()
@@ -50,13 +51,20 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
     """
     address = token["address"]
     symbol  = token.get("symbol", "???")
+    # Manual / copy callers have no decision row yet; mint one so the whole
+    # life of this attempt shares a decision_id in the journal.
+    if not token.get("decision_id"):
+        journal.record_candidate(token, decision="SNIPE", gate=0)
+    decision_id = token.get("decision_id")
 
     if address in _sniped:
         print(f"[SNIPER] Already sniped {symbol}, skipping.")
+        journal.record_result(decision_id, "blocked:already_sniped", False, mint=address)
         return None
 
     if is_honeypot(token):
         state.log("WARN", f"{symbol} failed honeypot check — skipping")
+        journal.record_result(decision_id, "blocked:honeypot", False, mint=address)
         return None
 
     buy_sol = amount_sol or BUY_AMOUNT_SOL
@@ -69,6 +77,7 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
         _gov_allow, _gov_reason, _ = check_before_buy(auto=False)
         if not _gov_allow:
             state.log("WARN", f"Risk governor blocked snipe — {_gov_reason}")
+            journal.record_result(decision_id, f"blocked:governor:{_gov_reason}", False, mint=address)
             return None
         buy_sol = apply_size_multiplier(buy_sol)
     except Exception:
@@ -83,6 +92,7 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
         _lim_ok, _lim_reason = False, f"limits check error: {e}"
     if not _lim_ok:
         state.log("WARN", f"{symbol} — blocked by hard limits: {_lim_reason}")
+        journal.record_result(decision_id, f"blocked:limits:{_lim_reason}", False, mint=address)
         return None
 
     # ── Paper path (default) ───────────────────────────────
@@ -92,9 +102,14 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
         state.log("SNIPE", f"[PAPER] Attempting to snipe {symbol} — {buy_sol} SOL")
         position = await broker.buy(token, amount_sol=buy_sol)
         if not position:
+            journal.record_result(decision_id, "failed:paper_buy", False, mint=address)
             return None
+        position["decision_id"] = decision_id
         _sniped.add(address)
         state.add_position(position)
+        journal.record_result(decision_id, "opened:paper", True, mint=address, amount_sol=buy_sol,
+                              tokens_out=position.get("tokens_out"), entry_price=position.get("entry_price"),
+                              quote_fallback=position.get("quote_fallback"))
         await notify_snipe(position)
         return position
 
@@ -121,9 +136,11 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
             "curve_pct": float(token.get("curve_pct") or 0),
             "wallet": token.get("wallet") or token.get("copy_wallet") or "",
             "copy_wallet": token.get("copy_wallet") or token.get("wallet") or "",
+            "decision_id": decision_id,
         }
         _sniped.add(address)
         state.add_position(position)
+        journal.record_result(decision_id, "opened:devnet_dry_run", True, mint=address)
         await notify_snipe(position)
         return position
 
@@ -213,10 +230,15 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
             "curve_pct": float(token.get("curve_pct") or 0),
             "wallet": token.get("wallet") or token.get("copy_wallet") or "",
             "copy_wallet": token.get("copy_wallet") or token.get("wallet") or "",
+            "decision_id": decision_id,
         }
 
         _sniped.add(address)
         state.add_position(position)
+        journal.record_result(decision_id, "opened:live_sent", True, mint=address, amount_sol=buy_sol,
+                              tokens_out=out_amount, entry_price=entry_price, tx_sig=tx_sig,
+                              slippage_bps=slippage_bps, quote_in=quote.get("inAmount"),
+                              quote_out=quote.get("outAmount"), price_impact_pct=quote.get("priceImpactPct"))
         state.log("BUY", f"[LIVE] {symbol} — {buy_sol} SOL | tx: {tx_sig[:16]}...")
         await notify_snipe(position)
 
@@ -224,7 +246,9 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
 
     except httpx.HTTPError as e:
         state.log("WARN", f"{symbol} — Network error during snipe: {e}")
+        journal.record_result(decision_id, f"failed:network:{e}", False, mint=address)
         return None
     except Exception as e:
         state.log("WARN", f"{symbol} — Snipe failed: {e}")
+        journal.record_result(decision_id, f"failed:{e}", False, mint=address)
         return None

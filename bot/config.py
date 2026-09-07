@@ -138,6 +138,19 @@ API_ALLOWED_HOSTS = [
     h.strip().lower() for h in os.getenv("API_ALLOWED_HOSTS", "localhost,127.0.0.1,::1").split(",") if h.strip()
 ]
 
+# Journal: decision record for every candidate + forward price path from the
+# bonding-curve account (see bot/journal.py). Records only; never trades.
+JOURNAL_ENABLED = os.getenv("JOURNAL_ENABLED", "true").lower() == "true"
+JOURNAL_DIR = os.getenv("JOURNAL_DIR", "")  # default: data/journal
+PATH_CHECKPOINTS_SECONDS = os.getenv("PATH_CHECKPOINTS_SECONDS", "30,60,300,900,3600")
+PATH_LOG_SAMPLE_RATE = float(os.getenv("PATH_LOG_SAMPLE_RATE", "1.0"))  # fraction of non-sniped candidates tracked
+PATH_TICK_SECONDS = int(os.getenv("PATH_TICK_SECONDS", "5"))
+PATH_GRACE_SECONDS = int(os.getenv("PATH_GRACE_SECONDS", "120"))
+PATH_LOG_MAX_OPEN = int(os.getenv("PATH_LOG_MAX_OPEN", "2000"))
+# Trader: after this many minutes with no price for an open position, mark it
+# STRANDED (logged CRITICAL + Telegram). The position is kept, not sold.
+NO_PRICE_STRANDED_MINUTES = int(os.getenv("NO_PRICE_STRANDED_MINUTES", "30"))
+
 # Periodic Telegram learning digest (reuses TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)
 LEARNING_DIGEST_ENABLED = os.getenv("LEARNING_DIGEST_ENABLED", "true").lower() == "true"
 LEARNING_DIGEST_HOURS = float(os.getenv("LEARNING_DIGEST_HOURS", "24"))  # stats window + default cadence

@@ -109,6 +109,8 @@ def update_position(address: str, updates: dict):
     """Update a position in memory AND database."""
     if address in _positions:
         _positions[address].update(updates)
+        if "stranded_at" in updates:
+            save_position(_positions[address])
         if "current_price" in updates:
             update_position_price(
                 address,

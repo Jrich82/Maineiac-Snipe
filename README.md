@@ -141,6 +141,9 @@ Enable ALPHA_ENABLED=true to poll **maineiac-alpha** (ALPHA_BASE_URL, default ht
 | GET | `/status` | Bot status and session stats |
 | GET | `/alpha` | Alpha poll stats (if enabled) |
 | GET | `/limits` | Hard loss caps and current headroom |
+| GET | `/decisions` | Journal: every candidate seen, decision, raw PumpPortal fields |
+| GET | `/decisions/{id}` | One decision plus its forward price path |
+| GET | `/journal/summary` | Base rate: price(t)/price(0) distribution per checkpoint |
 | GET | `/tokens` | Live token feed |
 | GET | `/positions` | Open positions |
 | GET | `/logs` | Activity log |
@@ -222,6 +225,25 @@ uvicorn api.server:app --host 127.0.0.1 --port 8000
 ```powershell
 python -m unittest tests.test_alpha_source -v
 ```
+
+## Journal: the instrument
+
+The bot records **every candidate it sees, bought or not**, so any entry or exit rule can be evaluated against the real base rate without trading it.
+
+- `decisions` table: one row per candidate at the moment it is scored, with the raw PumpPortal `newToken` fields (`traderPublicKey`, `initialBuy`, `solAmount`, `vSolInBondingCurve`, `vTokensInBondingCurve`, `bondingCurveKey`, `uri`, ...), the score arithmetic and gate, the decision (`SNIPE`, `SKIP_BELOW_GATE`, `SKIP_AUTO_OFF`, `SKIP_PAUSED`, `SKIP_COOLDOWN`, `SKIP_GOVERNOR`), and the result of any snipe attempt. A `decision_id` is carried into the position, `trade_features`, and every later event.
+- `candidate_path` table: the bonding-curve reserves and price at `PATH_CHECKPOINTS_SECONDS` (default +30s, +1m, +5m, +15m, +60m) for every tracked candidate, read directly from the curve account with one `getMultipleAccounts` call per tick. Checkpoint 0 is the WebSocket message itself.
+- `data/journal/events.jsonl`: append-only event stream (`candidate`, `snipe_result`, `sell`, `sell_failed`, `stranded`) keyed by `decision_id`. This is the 2am record.
+- An open position with no price for `NO_PRICE_STRANDED_MINUTES` is marked **STRANDED** (CRITICAL log, Telegram, persisted). It is kept, not sold, but it is no longer an invisible hold.
+
+Recommended first run: two to four weeks in paper mode with `AUTO_SNIPE=false`, then:
+
+```powershell
+python -m bot.journal --summary            # base rate per checkpoint
+python -m bot.journal --summary --hours 24
+python -m bot.journal --export paths.csv   # for your own analysis
+```
+
+`GET /journal/summary` shows, per checkpoint, the fraction of launches that reached 1.5x, 2x, 2.35x or fell to 0.824x, 0.5x, 0.2x of the launch price, plus how many curves completed (graduated) or disappeared. 2.35x and 0.824x are what the default TP/SL actually require after the 15% slippage haircut on both legs.
 
 ## Hard loss limits and API token
 

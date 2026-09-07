@@ -1,0 +1,467 @@
+"""
+journal.py — Decision record and forward price path (the instrument)
+
+Two questions this module exists to answer, weeks from now, with zero SOL spent:
+
+  1. "What did the bot see at 2:13am, what did it decide, and why?"
+     → one `decisions` row per candidate (bought or not) with the raw PumpPortal
+       fields, the score arithmetic, the gate, and the decision; plus a JSON-lines
+       event stream at data/journal/events.jsonl carrying the same decision_id
+       through buy, sell, and stranded events.
+
+  2. "What happened to the price of every launch we saw, whether or not we bought?"
+     → `candidate_path`: the bonding-curve reserves at +30s, +1m, +5m, +15m, +60m
+       (PATH_CHECKPOINTS_SECONDS), read straight from the curve account with one
+       getMultipleAccounts call per tick. Checkpoint 0 is the WebSocket message
+       itself. This turns every launch into a labelled example, so any entry or
+       exit rule can be evaluated against the base rate without trading it.
+
+Nothing here changes a trading decision. It only records.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import struct
+import sys
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from bot import config as cfg
+from bot import database as db
+
+# ── Config (read lazily so tests can monkeypatch bot.config) ───────────────
+
+def _enabled() -> bool:
+    return bool(getattr(cfg, "JOURNAL_ENABLED", True))
+
+
+def checkpoints() -> list[int]:
+    raw = getattr(cfg, "PATH_CHECKPOINTS_SECONDS", "30,60,300,900,3600")
+    out = []
+    for part in str(raw).split(","):
+        part = part.strip()
+        if part:
+            try:
+                v = int(float(part))
+                if v > 0:
+                    out.append(v)
+            except ValueError:
+                pass
+    return sorted(set(out)) or [30, 60, 300, 900, 3600]
+
+
+def _sample_rate() -> float:
+    try:
+        return max(0.0, min(1.0, float(getattr(cfg, "PATH_LOG_SAMPLE_RATE", 1.0))))
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def journal_dir() -> Path:
+    return Path(getattr(cfg, "JOURNAL_DIR", "") or (Path(db.DB_DIR) / "journal"))
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _iso(dt: datetime | None = None) -> str:
+    return (dt or _utcnow()).isoformat()
+
+
+def new_decision_id() -> str:
+    return uuid.uuid4().hex
+
+
+# ── JSON-lines event stream ─────────────────────────────────────────────────
+
+def emit(kind: str, **fields: Any) -> None:
+    """Append one event to data/journal/events.jsonl. Never raises."""
+    if not _enabled():
+        return
+    try:
+        d = journal_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        rec = {"ts": _iso(), "kind": kind}
+        rec.update({k: v for k, v in fields.items() if v is not None})
+        with (d / "events.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, default=str, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
+
+
+# ── Candidate decision record ───────────────────────────────────────────────
+
+_RAW_KEYS = {
+    "signature": "signature",
+    "traderPublicKey": "trader_public_key",
+    "bondingCurveKey": "bonding_curve",
+    "pool": "pool",
+    "uri": "uri",
+}
+_RAW_NUM = {
+    "initialBuy": "initial_buy",
+    "solAmount": "sol_amount",
+    "vSolInBondingCurve": "v_sol",
+    "vTokensInBondingCurve": "v_tokens",
+    "marketCapSol": "market_cap_sol",
+}
+PUMP_INITIAL_VIRTUAL_TOKENS = 1_073_000_000.0  # pump.fun initial virtual token reserves (whole tokens)
+
+
+def _num(v) -> float | None:
+    try:
+        return None if v is None else float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def record_candidate(
+    token: dict,
+    *,
+    decision: str,
+    block_reason: str = "",
+    gate: float | int | None = None,
+    raw: dict | None = None,
+) -> str:
+    """
+    Persist a decision row for a candidate at the moment it is scored. Returns
+    the decision_id (also written onto token["decision_id"]). Never raises.
+
+    decision ∈ SNIPE | SKIP_BELOW_GATE | SKIP_AUTO_OFF | SKIP_PAUSED |
+               SKIP_COOLDOWN | SKIP_GOVERNOR | SKIP_NO_CALLBACK
+    """
+    decision_id = token.get("decision_id") or new_decision_id()
+    token["decision_id"] = decision_id
+    if not _enabled():
+        return decision_id
+    try:
+        raw = raw or {}
+        row: dict[str, Any] = {
+            "decision_id": decision_id,
+            "seen_at": _iso(),
+            "source": str(token.get("source") or ""),
+            "mint": str(token.get("address") or raw.get("mint") or ""),
+            "symbol": str(token.get("symbol") or "")[:32],
+            "name": str(token.get("name") or "")[:128],
+            "mode": "paper" if cfg.is_paper_mode() else "live",
+            "filter_score": _num(token.get("filter_score")) or 0.0,
+            "score": _num(token.get("score")) or 0.0,
+            "gate": _num(gate) or 0.0,
+            "reasons": json.dumps(list(token.get("score_reasons") or []), default=str),
+            "decision": decision,
+            "block_reason": block_reason or "",
+            "result": "",
+            "position_opened": 0,
+            "alpha_score": _num(token.get("alpha_score")),
+        }
+        for k, col in _RAW_KEYS.items():
+            row[col] = str(raw.get(k) or "")[:256]
+        for k, col in _RAW_NUM.items():
+            row[col] = _num(raw.get(k))
+        v_sol, v_tok, sol_amt = row.get("v_sol"), row.get("v_tokens"), row.get("sol_amount")
+        row["dev_buy_pct_of_curve"] = (sol_amt / v_sol * 100.0) if (sol_amt and v_sol) else None
+        row["curve_pct_est"] = (
+            max(0.0, min(100.0, (1.0 - v_tok / PUMP_INITIAL_VIRTUAL_TOKENS) * 100.0)) if v_tok else None
+        )
+        # Track the forward path for sniped candidates always, others by sample rate
+        import random
+        row["track_path"] = 1 if (decision == "SNIPE" or random.random() < _sample_rate()) else 0
+        row["path_done"] = 0 if row["bonding_curve"] else 1
+        db.insert_decision(row)
+
+        # Checkpoint 0 from the message itself (SOL and whole tokens → lamports / raw)
+        if row["track_path"] and v_sol is not None and v_tok:
+            price = (v_sol) / (v_tok) if v_tok else None  # SOL per whole token
+            db.insert_path_point({
+                "decision_id": decision_id,
+                "checkpoint_s": 0,
+                "observed_at": row["seen_at"],
+                "status": "ok",
+                "v_sol_lamports": int(v_sol * 1e9),
+                "v_tokens_raw": int(v_tok * 1e6),
+                "real_sol_lamports": None,
+                "real_tokens_raw": None,
+                "price_sol_per_token": price,
+                "mcap_sol": row.get("market_cap_sol"),
+                "complete": 0,
+                "error": "",
+            })
+        emit("candidate", decision_id=decision_id, mint=row["mint"], symbol=row["symbol"],
+             source=row["source"], score=row["score"], filter_score=row["filter_score"],
+             gate=row["gate"], decision=decision, block_reason=block_reason or None,
+             v_sol=v_sol, dev_buy_pct=row["dev_buy_pct_of_curve"])
+    except Exception as e:  # journaling must never break the scanner
+        emit("journal_error", where="record_candidate", err=str(e))
+    return decision_id
+
+
+def record_result(decision_id: str | None, result: str, position_opened: bool | None = None, **fields) -> None:
+    """Attach the outcome of a snipe attempt to its decision row + event stream."""
+    if not decision_id or not _enabled():
+        return
+    try:
+        db.update_decision_result(decision_id, result, position_opened)
+    except Exception:
+        pass
+    emit("snipe_result", decision_id=decision_id, result=result, position_opened=position_opened, **fields)
+
+
+# ── Bonding-curve account decoding ──────────────────────────────────────────
+
+# Pump program BondingCurve account (anchor): 8-byte discriminator, then
+#   virtual_token_reserves u64, virtual_sol_reserves u64,
+#   real_token_reserves u64,    real_sol_reserves u64,
+#   token_total_supply u64,     complete bool(u8), [creator pubkey 32 bytes]
+# Layout per the public pump program IDL; the decoder sanity-checks reserves.
+BONDING_CURVE_MIN_LEN = 49
+TOKEN_DECIMALS = 6
+
+
+def decode_bonding_curve(data_b64: str) -> dict[str, Any]:
+    raw = base64.b64decode(data_b64)
+    if len(raw) < BONDING_CURVE_MIN_LEN:
+        raise ValueError(f"bonding curve account too short: {len(raw)} bytes")
+    v_tok, v_sol, r_tok, r_sol, supply = struct.unpack_from("<QQQQQ", raw, 8)
+    complete = bool(raw[48])
+    price = (v_sol / 1e9) / (v_tok / 10**TOKEN_DECIMALS) if v_tok > 0 else None
+    mcap = price * (supply / 10**TOKEN_DECIMALS) if (price is not None and supply) else None
+    return {
+        "v_tokens_raw": v_tok,
+        "v_sol_lamports": v_sol,
+        "real_tokens_raw": r_tok,
+        "real_sol_lamports": r_sol,
+        "token_total_supply_raw": supply,
+        "complete": complete,
+        "price_sol_per_token": price,
+        "mcap_sol": mcap,
+    }
+
+
+async def fetch_accounts(keys: list[str], client: httpx.AsyncClient | None = None) -> list[dict | None]:
+    """getMultipleAccounts (base64) via plain JSON-RPC. Returns one entry per key (None if missing)."""
+    if not keys:
+        return []
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=10.0)
+    try:
+        out: list[dict | None] = []
+        for i in range(0, len(keys), 100):  # RPC limit per call
+            chunk = keys[i:i + 100]
+            resp = await client.post(cfg.RPC_URL, json={
+                "jsonrpc": "2.0", "id": 1, "method": "getMultipleAccounts",
+                "params": [chunk, {"encoding": "base64", "commitment": "confirmed"}],
+            })
+            resp.raise_for_status()
+            body = resp.json()
+            if "error" in body:
+                raise RuntimeError(f"rpc error: {body['error']}")
+            values = (body.get("result") or {}).get("value") or [None] * len(chunk)
+            out.extend(values)
+        return out
+    finally:
+        if own:
+            await client.aclose()
+
+
+# ── Path scheduler ──────────────────────────────────────────────────────────
+
+def due_work(candidates: list[dict], now: datetime | None = None) -> tuple[list[tuple[dict, int]], list[str]]:
+    """
+    Given open candidates (with seen_at, done_checkpoints), return
+    (work, finished) where work = [(candidate, checkpoint_s)] for checkpoints
+    that are due and unrecorded, and finished = decision_ids with nothing left.
+    A checkpoint missed by more than PATH_GRACE_SECONDS is skipped, not
+    back-filled, so the observation time stays honest.
+    """
+    now = now or _utcnow()
+    cps = checkpoints()
+    grace = int(getattr(cfg, "PATH_GRACE_SECONDS", 120))
+    work: list[tuple[dict, int]] = []
+    finished: list[str] = []
+    for c in candidates:
+        try:
+            seen = datetime.fromisoformat(str(c["seen_at"]).replace("Z", "+00:00").replace("+00:00", ""))
+        except Exception:
+            finished.append(c["decision_id"]); continue
+        age = (now - seen).total_seconds()
+        done = set(c.get("done_checkpoints") or [])
+        remaining = [cp for cp in cps if cp not in done]
+        if not remaining:
+            finished.append(c["decision_id"]); continue
+        for cp in remaining:
+            if cp <= age <= cp + grace:
+                work.append((c, cp))
+        if age > cps[-1] + grace:
+            finished.append(c["decision_id"])  # last checkpoint passed (recorded or missed)
+    return work, finished
+
+
+async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
+    """One scheduler pass: fetch due curve accounts, write points, retire finished."""
+    stats = {"due": 0, "written": 0, "finished": 0, "errors": 0}
+    candidates = db.get_open_path_candidates(limit=int(getattr(cfg, "PATH_LOG_MAX_OPEN", 2000)))
+    work, finished = due_work(candidates)
+    stats["due"] = len(work)
+    if work:
+        keys = [c["bonding_curve"] for c, _ in work]
+        observed_at = _iso()
+        try:
+            accounts = await fetch_accounts(keys, client=client)
+        except Exception as e:
+            stats["errors"] += 1
+            emit("path_fetch_error", err=str(e), n=len(keys))
+            accounts = None
+        if accounts is not None:
+            for (c, cp), acct in zip(work, accounts):
+                row: dict[str, Any] = {
+                    "decision_id": c["decision_id"], "checkpoint_s": cp, "observed_at": observed_at,
+                    "status": "missing", "v_sol_lamports": None, "v_tokens_raw": None,
+                    "real_sol_lamports": None, "real_tokens_raw": None,
+                    "price_sol_per_token": None, "mcap_sol": None, "complete": 0, "error": "",
+                }
+                if acct and acct.get("data"):
+                    try:
+                        dec = decode_bonding_curve(acct["data"][0])
+                        row.update({
+                            "status": "complete" if dec["complete"] else "ok",
+                            "v_sol_lamports": dec["v_sol_lamports"], "v_tokens_raw": dec["v_tokens_raw"],
+                            "real_sol_lamports": dec["real_sol_lamports"], "real_tokens_raw": dec["real_tokens_raw"],
+                            "price_sol_per_token": dec["price_sol_per_token"], "mcap_sol": dec["mcap_sol"],
+                            "complete": 1 if dec["complete"] else 0,
+                        })
+                    except Exception as e:
+                        row["status"] = "error"; row["error"] = str(e)[:200]
+                try:
+                    db.insert_path_point(row)
+                    stats["written"] += 1
+                except Exception:
+                    stats["errors"] += 1
+    if finished:
+        db.mark_path_done(finished)
+        stats["finished"] = len(finished)
+    return stats
+
+
+async def run_path_logger():
+    """Background task: tick every PATH_TICK_SECONDS. Never crashes the bot."""
+    import asyncio
+    from bot import state
+    if not _enabled():
+        state.log("INFO", "Journal disabled (JOURNAL_ENABLED=false)")
+        return
+    tick = max(2, int(getattr(cfg, "PATH_TICK_SECONDS", 5)))
+    state.log("INFO", f"Journal path logger started — checkpoints {checkpoints()} s, tick {tick}s, "
+                      f"events at {journal_dir() / 'events.jsonl'}")
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        while True:
+            try:
+                st = await path_tick(client=client)
+                if st["errors"]:
+                    state.log("WARN", f"Journal path tick: {st}")
+            except Exception as e:
+                state.log("WARN", f"Journal path logger error: {e}")
+            await asyncio.sleep(tick)
+
+
+# ── Summary (the first analysis: unconditional path distribution) ───────────
+
+RATIO_BUCKETS = (("ge_1_5x", 1.5), ("ge_2x", 2.0), ("ge_2_35x", 2.35))
+DRAWDOWN_BUCKETS = (("le_0_824x", 0.824), ("le_0_5x", 0.5), ("le_0_2x", 0.2))
+
+
+def summarize(since_hours: float | None = None) -> dict[str, Any]:
+    """
+    For every candidate with a checkpoint-0 price, the ratio price(t)/price(0)
+    at each later checkpoint, bucketed. 2.35x and 0.824x are the mid-price
+    moves the current TP/SL actually require after the 15% slippage haircut
+    (see review/agents/03-quant.md F2). Also counts of decisions by kind.
+    """
+    since = _iso(_utcnow() - timedelta(hours=since_hours)) if since_hours else None
+    rows = db.get_path_matrix(since=since)
+    by_id: dict[str, dict[int, dict]] = {}
+    for r in rows:
+        by_id.setdefault(r["decision_id"], {})[int(r["checkpoint_s"])] = r
+    per_cp: dict[int, dict[str, Any]] = {}
+    for cps in by_id.values():
+        p0 = (cps.get(0) or {}).get("price_sol_per_token")
+        if not p0:
+            continue
+        for cp, r in cps.items():
+            if cp == 0:
+                continue
+            agg = per_cp.setdefault(cp, {"n": 0, "missing": 0, "complete": 0, "error": 0,
+                                         **{k: 0 for k, _ in RATIO_BUCKETS}, **{k: 0 for k, _ in DRAWDOWN_BUCKETS},
+                                         "ratios": []})
+            agg["n"] += 1
+            if r["status"] == "missing":
+                agg["missing"] += 1; continue
+            if r["status"] == "error":
+                agg["error"] += 1; continue
+            if r.get("complete"):
+                agg["complete"] += 1
+            p = r.get("price_sol_per_token")
+            if not p:
+                continue
+            ratio = p / p0
+            agg["ratios"].append(ratio)
+            for k, thr in RATIO_BUCKETS:
+                if ratio >= thr: agg[k] += 1
+            for k, thr in DRAWDOWN_BUCKETS:
+                if ratio <= thr: agg[k] += 1
+    out_cp = {}
+    for cp, agg in sorted(per_cp.items()):
+        rs = sorted(agg.pop("ratios"))
+        n_priced = len(rs)
+        def pct(x): return round(100.0 * x / agg["n"], 1) if agg["n"] else 0.0
+        def q(qq): return round(rs[min(n_priced - 1, int(qq * n_priced))], 6) if n_priced else None
+        out_cp[str(cp)] = {
+            "n": agg["n"], "n_priced": n_priced,
+            "pct_missing": pct(agg["missing"]), "pct_complete": pct(agg["complete"]),
+            **{f"pct_{k}": pct(agg[k]) for k, _ in RATIO_BUCKETS},
+            **{f"pct_{k}": pct(agg[k]) for k, _ in DRAWDOWN_BUCKETS},
+            "ratio_p10": q(0.10), "ratio_median": q(0.50), "ratio_p90": q(0.90),
+        }
+    return {
+        "since": since,
+        "candidates_with_t0": sum(1 for cps in by_id.values() if (cps.get(0) or {}).get("price_sol_per_token")),
+        "checkpoints_s": checkpoints(),
+        "by_checkpoint": out_cp,
+        "decisions": db.count_decisions_by("decision", since=since),
+        "block_reasons": db.count_decisions_by("block_reason", since=since),
+        "sources": db.count_decisions_by("source", since=since),
+        "note": "ratio = curve price at checkpoint / curve price at the newToken message. "
+                "2.35x and 0.824x are what the default TP/SL need after the 15% slippage haircut.",
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Maineiac-Snipe journal tools")
+    ap.add_argument("--summary", action="store_true", help="print the path distribution summary")
+    ap.add_argument("--hours", type=float, default=None, help="restrict to the last N hours")
+    ap.add_argument("--export", metavar="CSV", help="write the (decision, checkpoint, price) matrix to CSV")
+    args = ap.parse_args(argv)
+    if args.export:
+        import csv
+        rows = db.get_path_matrix(since=_iso(_utcnow() - timedelta(hours=args.hours)) if args.hours else None,
+                                  limit=10_000_000)
+        with open(args.export, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()) if rows else
+                               ["decision_id", "checkpoint_s", "status", "price_sol_per_token", "complete",
+                                "decision", "source", "seen_at"])
+            w.writeheader(); w.writerows(rows)
+        print(f"wrote {len(rows)} rows to {args.export}")
+    if args.summary or not args.export:
+        print(json.dumps(summarize(args.hours), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

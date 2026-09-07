@@ -20,6 +20,9 @@ from bot.config import (
 from bot import state
 from bot.notifications import notify_sell
 from bot.database import save_trade
+from bot import journal
+from bot.config import NO_PRICE_STRANDED_MINUTES
+from datetime import datetime, timezone
 
 CHECK_INTERVAL = 10
 # Entry vs first-observed-price ratio beyond which the trader refuses to act
@@ -58,7 +61,11 @@ async def check_position(position: dict):
 
     current_price = await get_token_price(address)
     if current_price is None:
+        _note_no_price(position)
         return
+    if position.get("no_price_since"):
+        position.pop("no_price_since", None)
+        position["no_price_ticks"] = 0
 
     # First-tick sanity guard. A position that has never been priced and
     # whose first observed price differs from entry by >1000x is not a real
@@ -95,6 +102,49 @@ async def check_position(position: dict):
 
     arrow = "📈" if pnl_pct >= 0 else "📉"
     print(f"[TRADER] {arrow} {symbol} | {pnl_pct:+.1f}% | price: {current_price:.8f}")
+
+
+def _note_no_price(position: dict) -> None:
+    """
+    Track how long a position has had no price. After NO_PRICE_STRANDED_MINUTES
+    mark it STRANDED once: CRITICAL log, journal event, Telegram, persisted
+    stranded_at. The position is kept (nothing to sell into), but it stops
+    being an invisible hold. A rug with no route looks exactly like this.
+    """
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    position["no_price_ticks"] = int(position.get("no_price_ticks") or 0) + 1
+    since_iso = position.get("no_price_since")
+    if not since_iso:
+        position["no_price_since"] = now.isoformat()
+        return
+    if position.get("stranded_at"):
+        return
+    try:
+        since = datetime.fromisoformat(str(since_iso))
+    except Exception:
+        position["no_price_since"] = now.isoformat()
+        return
+    if (now - since).total_seconds() >= NO_PRICE_STRANDED_MINUTES * 60:
+        symbol = position.get("symbol", "???")
+        state.update_position(position["address"], {"stranded_at": now.isoformat()})
+        try:
+            from bot.database import save_position
+            save_position(position)
+        except Exception:
+            pass
+        state.log("CRITICAL", f"{symbol} — no price for {NO_PRICE_STRANDED_MINUTES}+ min "
+                              f"({position['no_price_ticks']} ticks); marking STRANDED, position kept")
+        journal.emit("stranded", decision_id=position.get("decision_id"), mint=position["address"],
+                     symbol=symbol, amount_sol=position.get("amount_sol"), no_price_ticks=position["no_price_ticks"],
+                     no_price_since=since_iso)
+        try:
+            import asyncio
+            from bot.notifications import send_telegram
+            asyncio.get_event_loop().create_task(send_telegram(
+                f"⚠️ <b>STRANDED: {symbol}</b>\nNo price for {NO_PRICE_STRANDED_MINUTES}+ minutes. "
+                f"Position kept ({position.get('amount_sol')} SOL). Check the mint on Solscan."))
+        except Exception:
+            pass
 
 
 async def get_token_price(token_address: str) -> float | None:
@@ -161,6 +211,9 @@ async def sell_position(position: dict, reason: str = "MANUAL", pct: float = 100
         )
         state.remove_position(address)
         state.record_trade(won=won, pnl_sol=pnl_sol)
+        journal.emit("sell", decision_id=position.get("decision_id"), mint=address, symbol=symbol, mode="paper",
+                     reason=reason, pct=pct, pnl_pct=pnl, pnl_sol=pnl_sol, sol_out=result.get("sol_out"),
+                     exit_price=result.get("exit_price"), quote_fallback=result.get("quote_fallback"))
         state.log("SELL", f"[PAPER] {symbol} {reason} — {pnl:+.1f}% | {pnl_sol:+.3f} SOL")
         await notify_sell(position, reason)
         return
@@ -247,9 +300,15 @@ async def sell_position(position: dict, reason: str = "MANUAL", pct: float = 100
         )
         state.remove_position(address)
         state.record_trade(won=won, pnl_sol=pnl_sol)
+        journal.emit("sell", decision_id=position.get("decision_id"), mint=address, symbol=symbol, mode="live",
+                     reason=reason, pct=pct, pnl_pct=pnl, pnl_sol=pnl_sol, tx_sig=tx_sig,
+                     tokens_to_sell=tokens_to_sell, quote_out=quote.get("outAmount"),
+                     price_impact_pct=quote.get("priceImpactPct"), slippage_bps=slippage_bps)
         state.log("SELL", f"[LIVE] {symbol} {reason} — {pnl:+.1f}% | {pnl_sol:+.3f} SOL | tx: {tx_sig[:16]}...")
         await notify_sell(position, reason)
 
     except Exception as e:
         # CRITICAL FIX: do NOT drop the position on failed live sells
         state.log("WARN", f"{symbol} — sell execution error: {e} (keeping position)")
+        journal.emit("sell_failed", decision_id=position.get("decision_id"), mint=address, symbol=symbol,
+                     reason=reason, err=str(e))

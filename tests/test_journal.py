@@ -1,0 +1,258 @@
+"""
+Offline tests for the journal (bot/journal.py): decision record, bonding-curve
+decoding, path scheduling, summary math, and the scanner hook.
+
+Run:
+  python -m unittest tests.test_journal -v
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import struct
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+os.environ["PAPER_MODE"] = "true"
+os.environ["CONFIRM_LIVE"] = ""
+
+
+def _curve_bytes(v_tok: int, v_sol: int, r_tok: int = 0, r_sol: int = 0, supply: int = 10**15, complete: bool = False) -> str:
+    raw = bytes(8) + struct.pack("<QQQQQ", v_tok, v_sol, r_tok, r_sol, supply) + bytes([1 if complete else 0]) + bytes(32)
+    return base64.b64encode(raw).decode()
+
+
+class JournalBase(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        import bot.database as db
+        import bot.config as cfg
+        db.DB_DIR = Path(self._tmpdir.name)
+        db.DB_PATH = Path(self._tmpdir.name) / "test_journal.db"
+        db.init_db()
+        cfg.JOURNAL_ENABLED = True
+        cfg.JOURNAL_DIR = str(Path(self._tmpdir.name) / "journal")
+        cfg.PATH_CHECKPOINTS_SECONDS = "30,60,300"
+        cfg.PATH_LOG_SAMPLE_RATE = 1.0
+        cfg.PATH_GRACE_SECONDS = 120
+        self.db, self.cfg = db, cfg
+        from bot import journal
+        self.journal = journal
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    def _events(self):
+        p = Path(self.cfg.JOURNAL_DIR) / "events.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+
+
+class TestDecodeBondingCurve(unittest.TestCase):
+    def test_decode_price_and_flags(self):
+        from bot.journal import decode_bonding_curve
+        # 1,073,000,000 tokens (6 dec) vs 30 SOL virtual reserves → ~2.796e-8 SOL/token
+        v_tok = 1_073_000_000 * 10**6
+        v_sol = 30 * 10**9
+        d = decode_bonding_curve(_curve_bytes(v_tok, v_sol, supply=10**9 * 10**6))
+        self.assertEqual(d["v_tokens_raw"], v_tok)
+        self.assertEqual(d["v_sol_lamports"], v_sol)
+        self.assertFalse(d["complete"])
+        self.assertAlmostEqual(d["price_sol_per_token"], 30 / 1_073_000_000, places=15)
+        self.assertAlmostEqual(d["mcap_sol"], 30 / 1.073, places=6)  # 1B supply
+        d2 = decode_bonding_curve(_curve_bytes(v_tok, v_sol, complete=True))
+        self.assertTrue(d2["complete"])
+
+    def test_rejects_short_buffer(self):
+        from bot.journal import decode_bonding_curve
+        with self.assertRaises(ValueError):
+            decode_bonding_curve(base64.b64encode(bytes(20)).decode())
+
+
+class TestRecordCandidate(JournalBase):
+    def _msg(self, mint="Mint1111111111111111111111111111111111111111"):
+        return {
+            "signature": "sig", "mint": mint, "traderPublicKey": "Dev111", "txType": "create",
+            "initialBuy": 30_000_000.0, "solAmount": 1.5, "bondingCurveKey": "Curve111",
+            "vTokensInBondingCurve": 1_043_000_000.0, "vSolInBondingCurve": 31.5,
+            "marketCapSol": 30.2, "name": "Tok", "symbol": "TOK", "uri": "https://x/meta.json", "pool": "pump",
+        }
+
+    def test_row_has_raw_fields_derived_values_and_t0_point(self):
+        msg = self._msg()
+        token = {"address": msg["mint"], "symbol": "TOK", "name": "Tok", "source": "pump.fun",
+                 "filter_score": 30, "score": 30, "score_reasons": ["0% buy tax ✅"]}
+        did = self.journal.record_candidate(token, decision="SKIP_BELOW_GATE", block_reason="score 30 < gate 65",
+                                            gate=65, raw=msg)
+        self.assertEqual(token["decision_id"], did)
+        row = self.db.get_decision(did)
+        self.assertEqual(row["decision"], "SKIP_BELOW_GATE")
+        self.assertEqual(row["trader_public_key"], "Dev111")
+        self.assertEqual(row["bonding_curve"], "Curve111")
+        self.assertEqual(row["v_sol"], 31.5)
+        self.assertAlmostEqual(row["dev_buy_pct_of_curve"], 1.5 / 31.5 * 100, places=6)
+        self.assertAlmostEqual(row["curve_pct_est"], (1 - 1_043_000_000 / 1_073_000_000) * 100, places=6)
+        self.assertEqual(row["gate"], 65)
+        self.assertEqual(json.loads(row["reasons"]), ["0% buy tax ✅"])
+        self.assertEqual(row["track_path"], 1)
+        path = self.db.get_path(did)
+        self.assertEqual([p["checkpoint_s"] for p in path], [0])
+        self.assertAlmostEqual(path[0]["price_sol_per_token"], 31.5 / 1_043_000_000, places=15)
+        ev = self._events()
+        self.assertEqual(ev[-1]["kind"], "candidate")
+        self.assertEqual(ev[-1]["decision_id"], did)
+
+    def test_sniped_candidates_always_tracked_and_result_recorded(self):
+        self.cfg.PATH_LOG_SAMPLE_RATE = 0.0
+        msg = self._msg()
+        token = {"address": msg["mint"], "symbol": "TOK", "source": "pump.fun", "score": 90, "filter_score": 90}
+        did = self.journal.record_candidate(token, decision="SNIPE", gate=65, raw=msg)
+        self.assertEqual(self.db.get_decision(did)["track_path"], 1)
+        skip_tok = {"address": "Other11111111111111111111111111111111111111", "symbol": "O", "source": "pump.fun", "score": 30}
+        did2 = self.journal.record_candidate(skip_tok, decision="SKIP_BELOW_GATE", gate=65, raw=msg)
+        self.assertEqual(self.db.get_decision(did2)["track_path"], 0)
+        self.journal.record_result(did, "opened:paper", True, mint=msg["mint"], amount_sol=0.5)
+        row = self.db.get_decision(did)
+        self.assertEqual(row["result"], "opened:paper"); self.assertEqual(row["position_opened"], 1)
+        self.assertEqual(self._events()[-1]["kind"], "snipe_result")
+
+    def test_disabled_journal_still_mints_id_but_writes_nothing(self):
+        self.cfg.JOURNAL_ENABLED = False
+        token = {"address": "M" * 44, "symbol": "X", "source": "manual", "score": 100}
+        did = self.journal.record_candidate(token, decision="SNIPE", gate=0)
+        self.assertTrue(did)
+        self.assertIsNone(self.db.get_decision(did))
+        self.assertEqual(self._events(), [])
+
+
+class TestPathScheduler(JournalBase):
+    def test_due_work_and_finish_logic(self):
+        now = datetime(2026, 9, 7, 12, 0, 0)
+        def cand(age_s, done=()):
+            return {"decision_id": f"d{age_s}", "mint": "m", "bonding_curve": "c",
+                    "seen_at": (now - timedelta(seconds=age_s)).isoformat(), "done_checkpoints": list(done)}
+        work, finished = self.journal.due_work([
+            cand(10),            # nothing due yet
+            cand(35),            # 30 due
+            cand(70, done=[30]), # 60 due
+            cand(400, done=[30, 60, 300]),  # all done → finished
+            cand(1000, done=[30]),          # 60 & 300 missed beyond grace → finished, no work
+        ], now=now)
+        self.assertEqual(sorted((c["decision_id"], cp) for c, cp in work), [("d35", 30), ("d70", 60)])
+        self.assertEqual(sorted(finished), ["d1000", "d400"])
+
+    def test_path_tick_writes_points_from_faked_rpc(self):
+        msg = {"mint": "Mint1", "bondingCurveKey": "CurveA", "vTokensInBondingCurve": 1_073_000_000.0,
+               "vSolInBondingCurve": 30.0, "marketCapSol": 28.0, "solAmount": 0, "initialBuy": 0}
+        token = {"address": "Mint1", "symbol": "A", "source": "pump.fun", "score": 30}
+        did = self.journal.record_candidate(token, decision="SKIP_BELOW_GATE", gate=65, raw=msg)
+        # Backdate seen_at so checkpoint 30 is due
+        conn = self.db._get_connection()
+        conn.execute("UPDATE decisions SET seen_at = ? WHERE decision_id = ?",
+                     ((datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=40)).isoformat(), did))
+        conn.commit(); conn.close()
+
+        # Price doubled: same tokens, twice the SOL
+        acct = {"data": [_curve_bytes(1_073_000_000 * 10**6, 60 * 10**9), "base64"]}
+        with mock.patch.object(self.journal, "fetch_accounts", mock.AsyncMock(return_value=[acct])) as fa:
+            st = asyncio.run(self.journal.path_tick())
+        fa.assert_awaited_once()
+        self.assertEqual(fa.await_args.args[0], ["CurveA"])
+        self.assertEqual(st["written"], 1)
+        path = {p["checkpoint_s"]: p for p in self.db.get_path(did)}
+        self.assertIn(30, path)
+        self.assertEqual(path[30]["status"], "ok")
+        self.assertAlmostEqual(path[30]["price_sol_per_token"] / path[0]["price_sol_per_token"], 2.0, places=9)
+
+        # Missing account → status missing, still recorded
+        conn = self.db._get_connection()
+        conn.execute("UPDATE decisions SET seen_at = ? WHERE decision_id = ?",
+                     ((datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=65)).isoformat(), did))
+        conn.commit(); conn.close()
+        with mock.patch.object(self.journal, "fetch_accounts", mock.AsyncMock(return_value=[None])):
+            asyncio.run(self.journal.path_tick())
+        self.assertEqual({p["checkpoint_s"]: p["status"] for p in self.db.get_path(did)}[60], "missing")
+
+        summary = self.journal.summarize()
+        self.assertEqual(summary["candidates_with_t0"], 1)
+        self.assertEqual(summary["by_checkpoint"]["30"]["pct_ge_2x"], 100.0)
+        self.assertEqual(summary["by_checkpoint"]["60"]["pct_missing"], 100.0)
+        self.assertEqual(summary["decisions"], {"SKIP_BELOW_GATE": 1})
+
+
+class TestScannerHook(JournalBase):
+    def test_handle_token_records_decision_and_passes_id_to_snipe(self):
+        import bot.scanner as scanner
+        import bot.state as state
+        state._tokens.clear()
+        msg = {"signature": "s", "mint": "ScanMint111111111111111111111111111111111", "traderPublicKey": "Dev",
+               "initialBuy": 1e6, "solAmount": 1.0, "bondingCurveKey": "CurveS", "vTokensInBondingCurve": 1e9,
+               "vSolInBondingCurve": 31.0, "marketCapSol": 30.0, "name": "Scan", "symbol": "SCN", "uri": "u", "pool": "pump"}
+        seen = {}
+        async def fake_snipe(token, **kw):
+            seen["token"] = dict(token); return None
+        # 1) Below gate at defaults → SKIP_BELOW_GATE, no snipe
+        with mock.patch.object(scanner, "AUTO_SNIPE", True), mock.patch.object(scanner, "MIN_SCORE", 65), \
+             mock.patch.object(scanner, "notify_high_score_token", mock.AsyncMock()):
+            asyncio.run(scanner.handle_token(msg, None, fake_snipe))
+        rows = self.db.get_decisions(limit=10)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["decision"], "SKIP_BELOW_GATE")
+        self.assertEqual(rows[0]["score"], 30)  # every pump.fun token scores 30 today
+        self.assertEqual(rows[0]["trader_public_key"], "Dev")
+        self.assertNotIn("token", seen)
+        # 2) Gate lowered → SNIPE, callback receives the decision_id
+        with mock.patch.object(scanner, "AUTO_SNIPE", True), mock.patch.object(scanner, "MIN_SCORE", 10), \
+             mock.patch.object(scanner, "notify_high_score_token", mock.AsyncMock()):
+            asyncio.run(scanner.handle_token(msg, None, fake_snipe))
+        rows = self.db.get_decisions(limit=10)
+        snipe_rows = [r for r in rows if r["decision"] == "SNIPE"]
+        self.assertEqual(len(snipe_rows), 1)
+        self.assertEqual(seen["token"]["decision_id"], snipe_rows[0]["decision_id"])
+        # 3) AUTO_SNIPE off → SKIP_AUTO_OFF
+        with mock.patch.object(scanner, "AUTO_SNIPE", False), \
+             mock.patch.object(scanner, "notify_high_score_token", mock.AsyncMock()):
+            asyncio.run(scanner.handle_token(msg, None, fake_snipe))
+        self.assertIn("SKIP_AUTO_OFF", self.db.count_decisions_by("decision"))
+
+
+class TestStranded(JournalBase):
+    def test_position_marked_stranded_after_no_price_window(self):
+        import bot.trader as trader
+        import bot.state as state
+        self.cfg.NO_PRICE_STRANDED_MINUTES = 1
+        trader.NO_PRICE_STRANDED_MINUTES = 1
+        addr = "Strand111111111111111111111111111111111111"
+        pos = {"address": addr, "symbol": "STR", "name": "S", "amount_sol": 0.5, "tokens_out": 1e12,
+               "entry_price": 5e-13, "current_price": 5e-13, "pnl_pct": 0.0, "paper": True, "decision_id": "dX"}
+        state._positions[addr] = pos
+        async def no_price(_a): return None
+        with mock.patch.object(trader, "get_token_price", no_price), \
+             mock.patch("bot.notifications.send_telegram", mock.AsyncMock()):
+            asyncio.run(trader.check_position(pos))          # starts the clock
+            self.assertIn("no_price_since", pos)
+            pos["no_price_since"] = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=2)).isoformat()
+            asyncio.run(trader.check_position(pos))          # crosses the window
+        self.assertTrue(pos.get("stranded_at"))
+        self.assertIn(addr, {p["address"] for p in state.get_positions()}, "stranded positions are kept")
+        self.assertEqual(self._events()[-1]["kind"], "stranded")
+        # persisted
+        saved = {p["address"]: p for p in self.db.load_all_positions()}
+        self.assertTrue(saved[addr]["stranded_at"])
+        state._positions.pop(addr, None)
+
+
+if __name__ == "__main__":
+    unittest.main()

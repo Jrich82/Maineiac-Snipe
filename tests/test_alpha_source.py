@@ -325,6 +325,20 @@ class TestBoostAndUnwrap(unittest.TestCase):
 
 
 class TestProcessAlphaItemsOffline(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # process_alpha_items journals every candidate; keep that out of the real data/ DB
+        import tempfile
+        import bot.database as db
+        import bot.config as cfg
+        self._tmpdir = tempfile.TemporaryDirectory()
+        db.DB_DIR = Path(self._tmpdir.name)
+        db.DB_PATH = Path(self._tmpdir.name) / "test_alpha.db"
+        db.init_db()
+        cfg.JOURNAL_DIR = str(Path(self._tmpdir.name) / "journal")
+
+    async def asyncTearDown(self):
+        self._tmpdir.cleanup()
+
     async def test_process_scores_without_snipe(self):
         from bot.alpha_source import process_alpha_items
 
