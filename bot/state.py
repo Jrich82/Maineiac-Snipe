@@ -295,6 +295,13 @@ def get_status() -> dict:
         status["paper_pnl_sol"] = None
 
     status["alpha"] = get_alpha_status()
+    # The dashboard needs these to stop presenting dead features as live ones:
+    # copy trading is non-functional and off, and every pump.fun token scores at
+    # most 10 against MIN_SCORE, so a scanner buying nothing is correct.
+    from bot.config import COPY_TRADING_ENABLED, AUTO_SNIPE, MIN_SCORE
+    status["copy_trading_enabled"] = COPY_TRADING_ENABLED
+    status["auto_snipe"] = AUTO_SNIPE
+    status["min_score"] = MIN_SCORE
     return status
 
 def set_active(active: bool):
