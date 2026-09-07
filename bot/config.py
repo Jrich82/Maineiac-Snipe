@@ -113,6 +113,31 @@ RISK_SIZE_MULTIPLIER_FLOOR = float(os.getenv("RISK_SIZE_MULTIPLIER_FLOOR", "0.25
 RISK_MAX_OPEN_POSITIONS = int(os.getenv("RISK_MAX_OPEN_POSITIONS", "5"))
 RISK_STRESSED_MAX_OPEN = int(os.getenv("RISK_STRESSED_MAX_OPEN", "1"))
 
+# Hard loss limits — enforced in sniper.execute_snipe for every entry path
+# (auto, alpha, copy, manual) before the paper/live branch. These cannot be
+# disabled: a missing, zero, or negative value falls back to the default.
+def _positive_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "")
+    try:
+        val = float(raw) if raw.strip() else default
+    except ValueError:
+        val = default
+    if val <= 0:
+        print(f"[CONFIG] {name}={raw!r} is not a positive number; using default {default}")
+        val = default
+    return val
+
+MAX_POSITION_SOL       = _positive_float("MAX_POSITION_SOL", 1.0)   # per single buy
+MAX_TOTAL_EXPOSURE_SOL = _positive_float("MAX_TOTAL_EXPOSURE_SOL", 2.0)  # sum of open positions + new buy
+MAX_DAILY_LOSS_SOL     = _positive_float("MAX_DAILY_LOSS_SOL", 1.0)  # realized loss per UTC day
+
+# API security. Token is required on every mutating request. Leave blank to
+# have the server generate one into data/api_token on first run.
+API_TOKEN = os.getenv("API_TOKEN", "").strip()
+API_ALLOWED_HOSTS = [
+    h.strip().lower() for h in os.getenv("API_ALLOWED_HOSTS", "localhost,127.0.0.1,::1").split(",") if h.strip()
+]
+
 # Periodic Telegram learning digest (reuses TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)
 LEARNING_DIGEST_ENABLED = os.getenv("LEARNING_DIGEST_ENABLED", "true").lower() == "true"
 LEARNING_DIGEST_HOURS = float(os.getenv("LEARNING_DIGEST_HOURS", "24"))  # stats window + default cadence

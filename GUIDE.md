@@ -196,7 +196,7 @@ Open PowerShell as Administrator, then:
 cd C:\Downloads\maineiac-snipe\maineiac-snipe
 
 # Start the bot + API server
-uvicorn api.server:app --reload --port 8000
+uvicorn api.server:app --host 127.0.0.1 --port 8000
 ```
 
 You should see output like:
@@ -251,6 +251,7 @@ COPY_DELAY_SECONDS=0.5  # wait this long before copying (verify it's real)
 
 ### Money rules
 - Never put more in the bot wallet than you can afford to lose completely
+- The bot enforces three hard caps on every buy: `MAX_POSITION_SOL`, `MAX_TOTAL_EXPOSURE_SOL`, `MAX_DAILY_LOSS_SOL` (see README "Hard loss limits"). Set them to your real daily pain threshold; they cannot be turned off.
 - Start with 1 SOL, get comfortable, then scale up
 - Take profits out of the bot wallet regularly — don't let it stack up
 - Memecoins are gambling. The bot makes smarter bets, it doesn't guarantee wins.

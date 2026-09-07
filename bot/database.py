@@ -465,6 +465,25 @@ def get_analytics() -> dict:
     }
 
 
+def get_realized_pnl_for_day(day_prefix: str, is_paper: bool) -> float:
+    """
+    Sum of pnl_sol over SELL rows created on a given UTC day (ISO prefix
+    'YYYY-MM-DD'), for one trading mode, excluding simulation rows.
+    Used by bot.limits for the daily loss cap; the trades table is the
+    persisted day key, so the cap survives restarts.
+    """
+    conn = _get_connection()
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
+    sim_clause = "AND COALESCE(is_sim, 0) = 0" if "is_sim" in cols else ""
+    row = conn.execute(
+        f"""SELECT COALESCE(SUM(pnl_sol), 0) AS pnl FROM trades
+            WHERE side = 'SELL' AND is_paper = ? AND created_at LIKE ? {sim_clause}""",
+        (1 if is_paper else 0, f"{day_prefix}%"),
+    ).fetchone()
+    conn.close()
+    return float(row["pnl"] if row and row["pnl"] is not None else 0.0)
+
+
 # ── LEARNING / FEATURE STORE ───────────────────────────────
 
 def save_trade_features(

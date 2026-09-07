@@ -7,6 +7,7 @@ The dashboard makes HTTP requests here to get live data and send commands.
 Endpoints:
   GET  /status          → bot status, P&L, trade count, paper vs live
   GET  /risk            → risk governor: drawdown, streak, size, cooldown
+  GET  /limits          → hard caps: per-buy, total exposure, daily loss
   GET  /tokens          → live pump.fun token feed
   GET  /positions       → open positions
   GET  /logs            → activity log
@@ -17,7 +18,10 @@ Endpoints:
   POST /learning/digest → send Telegram learning/risk digest
 
 Run with:
-  uvicorn api.server:app --reload --port 8000
+  uvicorn api.server:app --host 127.0.0.1 --port 8000
+
+Every POST/DELETE requires `Authorization: Bearer <API_TOKEN>` and JSON
+(see api/security.py). GET /limits shows the hard loss caps.
 """
 
 import asyncio
@@ -34,7 +38,8 @@ from bot.copier  import run_copier
 from bot.sniper  import execute_snipe
 from bot.database import get_analytics, get_all_trades
 from bot.notifications import notify_bot_started, notify_bot_stopped
-from bot.config import is_paper_mode, PAPER_STARTING_SOL, ALPHA_ENABLED
+from bot.config import is_paper_mode, PAPER_STARTING_SOL, ALPHA_ENABLED, MAX_POSITION_SOL
+from api.security import install_security
 from bot.alpha_source import run_alpha_source
 
 
@@ -66,6 +71,10 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(run_digest_loop())
     state.log("INFO", "Learning digest loop task started")
 
+    from bot.limits import get_state as _limits_state
+    _lim = _limits_state()
+    state.log("INFO", f"Hard limits — per-buy {_lim['max_position_sol']} SOL, exposure {_lim['max_total_exposure_sol']} SOL, daily loss {_lim['max_daily_loss_sol']} SOL")
+    state.log("INFO", f"API token source: {app.state.api_token_source} (mutating requests require Authorization: Bearer)")
     state.log("INFO", "All bot tasks running ✅")
     await notify_bot_started()
     yield
@@ -137,6 +146,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Host allow-list, JSON-only mutations, bearer token on POST/DELETE.
+# Added after CORS so it is the outermost layer.
+install_security(app)
+
 
 class SnipeRequest(BaseModel):
     address: str
@@ -187,6 +200,11 @@ async def manual_snipe(body: SnipeRequest):
     """Manually trigger a snipe for a specific token address."""
     if not state.is_active():
         raise HTTPException(status_code=400, detail="Bot is paused — resume before sniping")
+    if body.amount_sol is not None and not (0 < body.amount_sol <= MAX_POSITION_SOL):
+        raise HTTPException(
+            status_code=400,
+            detail=f"amount_sol must be in (0, {MAX_POSITION_SOL}] (MAX_POSITION_SOL)",
+        )
     token = {
         "address": body.address,
         "symbol":  body.symbol,
@@ -260,6 +278,13 @@ def get_risk():
     effective max open positions, auto-snipe pause / cooldown.
     """
     from bot.risk_governor import get_state
+    return get_state()
+
+
+@app.get("/limits")
+def get_limits():
+    """Hard loss caps and current headroom (per-buy, total exposure, daily loss)."""
+    from bot.limits import get_state
     return get_state()
 
 

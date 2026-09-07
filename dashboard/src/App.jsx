@@ -605,12 +605,22 @@ export default function App() {
 
   // ── Actions ───────────────────────────────────────────────
   const handleSnipe = async (token) => {
+    const live = status && status.paper_mode === false
+    const msg = live
+      ? `LIVE MODE — spend real SOL on ${token.symbol || token.address}?\n\nThis buys immediately with your configured BUY_AMOUNT_SOL.`
+      : `Paper snipe ${token.symbol || token.address}?`
+    if (!window.confirm(msg)) return
     setSniped(p => ({ ...p, [token.address]: true }))
-    await api.manualSnipe(token.address, token.symbol)
+    const r = await api.manualSnipe(token.address, token.symbol)
+    if (!r) setSniped(p => { const n = { ...p }; delete n[token.address]; return n })
     setTimeout(fetchAll, 500)
   }
 
   const handleClose = async (address) => {
+    const pos = positions.find(p => p.address === address)
+    const label = pos ? pos.symbol : address.slice(0, 8)
+    const live = status && status.paper_mode === false
+    if (!window.confirm(`${live ? 'LIVE MODE — sell' : 'Close paper position'} ${label} now at market?`)) return
     await api.closePosition(address)
     setTimeout(fetchAll, 500)
   }

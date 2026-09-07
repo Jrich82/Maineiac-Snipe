@@ -74,6 +74,17 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
     except Exception:
         pass
 
+    # Hard limits: per-buy size, total open exposure, daily realized loss.
+    # Applies to every entry path in every mode and fails closed on error.
+    try:
+        from bot.limits import check_buy
+        _lim_ok, _lim_reason = check_buy(buy_sol)
+    except Exception as e:
+        _lim_ok, _lim_reason = False, f"limits check error: {e}"
+    if not _lim_ok:
+        state.log("WARN", f"{symbol} — blocked by hard limits: {_lim_reason}")
+        return None
+
     # ── Paper path (default) ───────────────────────────────
     if is_paper_mode():
         from bot.paper_broker import get_broker

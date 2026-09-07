@@ -68,7 +68,7 @@ pip install -r requirements.txt
 
 ### 3. Run the bot + API
 ```powershell
-uvicorn api.server:app --reload --port 8000
+uvicorn api.server:app --host 127.0.0.1 --port 8000
 ```
 
 ### 4. Run the dashboard (separate terminal)
@@ -140,13 +140,14 @@ Enable ALPHA_ENABLED=true to poll **maineiac-alpha** (ALPHA_BASE_URL, default ht
 |---|---|---|
 | GET | `/status` | Bot status and session stats |
 | GET | `/alpha` | Alpha poll stats (if enabled) |
+| GET | `/limits` | Hard loss caps and current headroom |
 | GET | `/tokens` | Live token feed |
 | GET | `/positions` | Open positions |
 | GET | `/logs` | Activity log |
 | GET | `/analytics` | Win rate, PnL, best/worst trade |
 | GET | `/trades` | Trade history |
 | GET | `/wallets` | Watched wallets |
-| POST | `/bot/toggle` | Pause/resume bot |
+| POST | `/bot/toggle` | Pause/resume bot (token required) |
 | POST | `/snipe` | Manual snipe |
 | POST | `/positions/{addr}/close` | Close a position |
 | POST | `/wallets/watch` | Add copy-trade wallet |
@@ -170,7 +171,7 @@ Paper mode is **ON by default**. The bot simulates buys/sells using Jupiter quot
 # PAPER_STARTING_SOL=10
 # CONFIRM_LIVE=
 
-uvicorn api.server:app --reload --port 8000
+uvicorn api.server:app --host 127.0.0.1 --port 8000
 ```
 
 ### Enable live trading (dual confirmation required)
@@ -210,7 +211,7 @@ ALPHA_MIN_SCORE=2.0
 ALPHA_SCORE_BOOST=5
 
 # 3) Restart Snipe (paper mode stays default)
-uvicorn api.server:app --reload --port 8000
+uvicorn api.server:app --host 127.0.0.1 --port 8000
 ```
 
 ### Status
@@ -222,8 +223,23 @@ uvicorn api.server:app --reload --port 8000
 python -m unittest tests.test_alpha_source -v
 ```
 
+## Hard loss limits and API token
+
+Three caps are enforced on **every** buy, from every source, in paper and live mode, before the order is placed. They are separate from the learning-driven risk governor and cannot be switched off (a zero, negative, or missing value falls back to the default):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MAX_POSITION_SOL` | 1.0 | Largest single buy. `POST /snipe` rejects a larger `amount_sol` with 400. |
+| `MAX_TOTAL_EXPOSURE_SOL` | 2.0 | Open positions (same mode) plus the new buy may not exceed this. |
+| `MAX_DAILY_LOSS_SOL` | 1.0 | Once realized SELL PnL for the UTC day reaches this loss, no buys until 00:00 UTC. Persisted in the trades table, so a restart does not reset it. |
+
+`GET /limits` shows the caps and remaining headroom. A blocked buy is logged as `WARN ... blocked by hard limits: <reason>`.
+
+The API is local-only and every `POST`/`DELETE` requires `Authorization: Bearer <API_TOKEN>` plus `Content-Type: application/json`. Set `API_TOKEN` in `.env`, or leave it blank and the server generates one into `data/api_token` on first start. The dashboard dev proxy (`dashboard/vite.config.js`) reads the token from either place and injects it, so the browser never holds it. Requests whose `Host` is not in `API_ALLOWED_HOSTS` are refused. Manual Snipe and Close buttons ask for confirmation, and say so when the bot is in live mode.
+
 ## ⚠️ Safety
 - Start with 0.1-0.5 SOL while testing
+- Keep `MAX_TOTAL_EXPOSURE_SOL` and `MAX_DAILY_LOSS_SOL` at or below what you are prepared to lose in a day
 - Keep PAPER_MODE=true until you are ready for real funds
 - Live requires PAPER_MODE=false AND CONFIRM_LIVE=YES
 - Use DEVNET_MODE=true as an extra dry-run when live is enabled
