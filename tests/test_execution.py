@@ -108,7 +108,6 @@ class ExecBase(unittest.TestCase):
         patches = [
             mock.patch.object(s, "is_paper_mode", return_value=False),
             mock.patch.object(s, "is_live_trading", return_value=True),
-            mock.patch.object(s, "DEVNET_MODE", False),
             mock.patch.object(s.httpx, "AsyncClient", _FakeJupiter),
             mock.patch("solders.transaction.VersionedTransaction", _FakeTx),
             mock.patch.object(s, "notify_snipe", mock.AsyncMock()),

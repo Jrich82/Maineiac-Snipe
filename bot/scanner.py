@@ -67,18 +67,26 @@ async def handle_token(msg: dict, ws, snipe_callback):
     if "mint" not in msg:
         return
 
+    v_tokens = float(msg.get("vTokensInBondingCurve") or 0)
+    v_sol = float(msg.get("vSolInBondingCurve") or msg.get("liquidity") or 0)
     token = {
         "address":  msg.get("mint", ""),
         "name":     msg.get("name", "UNKNOWN"),
         "symbol":   msg.get("symbol", "???"),
-        "market_cap": msg.get("marketCapSol", 0) * 150,
-        "holders":  msg.get("holderCount", 0),
-        "lp_locked": msg.get("lpLocked", False),
-        "buy_tax":  msg.get("buyTax", 0),
-        "sell_tax": msg.get("sellTax", 0),
-        "curve_pct": msg.get("vTokensInBondingCurve", 0),
-        # liquidity proxy: SOL in bonding curve when provided by pump portal
-        "liquidity": float(msg.get("vSolInBondingCurve") or msg.get("liquidity") or 0),
+        # PumpPortal reports market cap in SOL; scored against MAX_MARKET_CAP_SOL (no USD conversion)
+        "market_cap_sol": float(msg.get("marketCapSol") or 0),
+        # Fields below are only set when the feed actually provides them. PumpPortal's
+        # newToken payload has none of them; a missing value is unknown, not zero.
+        "holders":  msg.get("holderCount"),
+        "lp_locked": msg.get("lpLocked"),
+        "buy_tax":  msg.get("buyTax"),
+        "sell_tax": msg.get("sellTax"),
+        # Bonding-curve progress in percent (1.073e9 virtual tokens at launch)
+        "curve_pct": max(0.0, min(100.0, (1.0 - v_tokens / 1_073_000_000.0) * 100.0)) if v_tokens else 0.0,
+        "liquidity": v_sol,  # SOL in the bonding curve
+        "bonding_curve": msg.get("bondingCurveKey") or "",
+        "creator": msg.get("traderPublicKey") or "",
+        "dev_buy_sol": float(msg.get("solAmount") or 0),
         "timestamp": datetime.utcnow().isoformat(),
         "source":   "pump.fun",
     }
@@ -109,7 +117,7 @@ async def handle_token(msg: dict, ws, snipe_callback):
     except Exception:
         gate = MIN_SCORE
     flag = "🔥" if score >= 80 else "✅" if score >= gate else "❌"
-    print(f"[SCANNER] {flag} {token['symbol']} | Score: {score} | MC: ${token['market_cap']:.0f} | {', '.join(reasons)}")
+    print(f"[SCANNER] {flag} {token['symbol']} | Score: {score} | MC: {token['market_cap_sol']:.1f} SOL | {', '.join(reasons)}")
 
     state.add_token(token)
 

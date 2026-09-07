@@ -156,33 +156,24 @@ Don't snipe until this many wallets hold the token.
 
 ## PART 3 — HOW THE SCORING SYSTEM WORKS
 
-Every new token gets a score from 0 to 100.
-The bot only snipes tokens above your MIN_SCORE.
+Every candidate gets a score from 0 to 100, and the bot only auto-snipes above your MIN_SCORE.
 
-### How points are assigned (v2 — improved):
-| Signal | Points | Why it matters |
-|---|---|---|
-| LP Locked | +30 | Can't pull liquidity and run |
-| 0% buy tax | +15 | Not a honeypot |
-| 0% sell tax | +15 | You can actually sell |
-| Enough holders | +10 | Not one person pumping it |
-| Good market cap | +10 | Not already pumped |
-| Token age >10min | +10 | Survived initial dump window |
-| Top holder <20% | +10 | No single whale can crash it |
-| Clean deployer | +5 | No rug history |
-| High taxes (>5%) | -25 | Classic rugpull sign |
-| Extreme taxes (>10%) | -30 | Almost certainly a honeypot |
-| No holders yet | -10 | Brand new, higher risk |
-| Very new (<5min) | -15 | Too early, high risk |
-| Top holder >50% | -20 | Whale can dump and crash price |
-| Sketchy deployer | -15 | Has rugged before |
+**The honest version first:** the scorer only counts signals that are actually present. PumpPortal's new-token feed gives us one scorable signal, market cap in SOL. It does **not** send holder counts, taxes, or LP-lock flags, and pump.fun bonding-curve tokens have no taxes and no LP to lock anyway. So today a pump.fun token can score at most **10**, and with MIN_SCORE=65 the scanner will never auto-buy. That is intentional until the scoring is rebuilt on the data the journal is collecting (see README "Journal").
 
-### Example:
-A token with LP locked + 0% taxes + 50 holders + $20K MC + 15min old + top holder 10% would score:
-30 + 15 + 15 + 10 + 10 + 10 + 10 = **100/100** ✅ — bot would snipe this
+### Points (only when the data exists)
+| Signal | Points |
+|---|---|
+| Market cap ≤ MAX_MARKET_CAP_SOL (default 300 SOL) | +10, or −10 if above |
+| Holder count (no source provides this yet) | +10 / +5 / −10 for zero |
+| Token age (no source provides this yet) | +10 / +5 / −15 under 5 min |
+| Top holder % (no source provides this yet) | +10 / +3 / −20 over 50% |
+| Deployer rug history (no source provides this yet) | +5 / −5 / −15 |
+| Explicit buy/sell tax over 5% / over 10% | −25 / −30 |
 
-A token with no LP lock + 8% sell tax + 2min old would score:
-0 + 15 + 0 + 10 + 10 - 15 - 25 = **0/100** ❌ — bot skips this
+### Example
+A fresh pump.fun launch at 30 SOL market cap: **10/100** ❌ — below MIN_SCORE, the bot records it in the journal and does not buy.
+
+The same token bought manually from the dashboard gets score 100 (manual snipes bypass scoring) but still goes through the hard loss limits.
 
 ---
 

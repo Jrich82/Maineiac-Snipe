@@ -41,7 +41,7 @@ from bot.copier  import run_copier
 from bot.sniper  import execute_snipe
 from bot.database import get_analytics, get_all_trades
 from bot.notifications import notify_bot_started, notify_bot_stopped
-from bot.config import is_paper_mode, PAPER_STARTING_SOL, ALPHA_ENABLED, MAX_POSITION_SOL
+from bot.config import is_paper_mode, PAPER_STARTING_SOL, ALPHA_ENABLED, MAX_POSITION_SOL, COPY_TRADING_ENABLED
 from api.security import install_security
 from bot.alpha_source import run_alpha_source
 
@@ -70,8 +70,12 @@ async def lifespan(app: FastAPI):
     tasks = [
         asyncio.create_task(run_scanner(snipe_callback=execute_snipe), name="scanner"),
         asyncio.create_task(run_trader(), name="trader"),
-        asyncio.create_task(run_copier(snipe_callback=execute_snipe), name="copier"),
     ]
+    if COPY_TRADING_ENABLED:
+        tasks.append(asyncio.create_task(run_copier(snipe_callback=execute_snipe), name="copier"))
+        state.log("WARN", "Copy trading ENABLED — this path is known non-functional and unbudgeted (see README Status)")
+    else:
+        state.log("INFO", "Copy trading off (COPY_TRADING_ENABLED=false; non-functional, see README Status)")
     if ALPHA_ENABLED:
         tasks.append(asyncio.create_task(run_alpha_source(snipe_callback=execute_snipe), name="alpha"))
         state.log("INFO", "Alpha signal source task started")
