@@ -82,7 +82,7 @@ async def main(argv: list[str] | None = None) -> int:
     if mint and not curve:
         curve = derive_curve_pda(mint)
 
-    out: dict = {"rpc_url": cfg.RPC_URL, "mint": mint, "curve_pda": curve}
+    out: dict = {"rpc_url": cfg.redact_url(cfg.RPC_URL), "mint": mint, "curve_pda": curve}
     if row:
         out["pumpportal_bonding_curve"] = row.get("bonding_curve")
         out["pda_matches_pumpportal"] = (row.get("bonding_curve") == curve)
@@ -125,7 +125,7 @@ async def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(out, indent=2, default=str))
     else:
-        print(f"RPC:            {cfg.RPC_URL}")
+        print(f"RPC:            {cfg.redact_url(cfg.RPC_URL)}")
         print(f"Mint:           {mint}")
         print(f"Curve PDA:      {curve}")
         if row:

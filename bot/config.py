@@ -14,6 +14,27 @@ PRIVATE_KEY = os.getenv("PRIVATE_KEY", "")
 # Solana RPC (use a Helius/QuickNode endpoint; the public one is rate-limited)
 RPC_URL = os.getenv("RPC_URL", "https://api.mainnet-beta.solana.com")
 
+
+def redact_url(url: str) -> str:
+    """
+    Scheme and host only — safe to print, log, or write to a file.
+
+    RPC providers carry the API key in the URL: Helius and Alchemy put it in the
+    query string, QuickNode in the path. So neither the query nor the path can
+    be shown, and httpx puts the whole URL into the message that
+    `raise_for_status()` raises, which is how a 401 or 429 ends up in
+    events.jsonl and GET /logs.
+    """
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(url)
+        if not u.hostname:
+            return "<malformed RPC_URL>"
+        host = u.hostname + (f":{u.port}" if u.port else "")
+        return f"{u.scheme}://{host}" if u.scheme else host
+    except Exception:
+        return "<unparseable RPC_URL>"
+
 # Paper trading (default ON — no real funds at risk)
 PAPER_MODE = os.getenv("PAPER_MODE", "true").lower() == "true"
 PAPER_STARTING_SOL = float(os.getenv("PAPER_STARTING_SOL", "10"))

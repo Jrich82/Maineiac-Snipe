@@ -45,7 +45,10 @@ async def rpc_call(method: str, params: list, client: httpx.AsyncClient | None =
     client = client or httpx.AsyncClient(timeout=10.0, transport=HTTP_TRANSPORT)
     try:
         resp = await client.post(cfg.RPC_URL, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-        resp.raise_for_status()
+        # Not raise_for_status(): its message embeds the full URL including the
+        # API key, and this exception is logged and shown in the dashboard.
+        if resp.status_code >= 400:
+            raise RuntimeError(f"rpc {method} HTTP {resp.status_code} from {cfg.redact_url(cfg.RPC_URL)}")
         body = resp.json()
         if "error" in body:
             raise RuntimeError(f"rpc {method} error: {body['error']}")

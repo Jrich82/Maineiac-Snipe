@@ -259,7 +259,11 @@ async def fetch_accounts(keys: list[str], client: httpx.AsyncClient | None = Non
                 "jsonrpc": "2.0", "id": 1, "method": "getMultipleAccounts",
                 "params": [chunk, {"encoding": "base64", "commitment": "confirmed"}],
             })
-            resp.raise_for_status()
+            # Not raise_for_status(): httpx puts the full URL, API key and all,
+            # into the message, and this exception is written to events.jsonl
+            # and surfaced at GET /logs and GET /health.
+            if resp.status_code >= 400:
+                raise RuntimeError(f"rpc HTTP {resp.status_code} from {cfg.redact_url(cfg.RPC_URL)}")
             body = resp.json()
             if "error" in body:
                 raise RuntimeError(f"rpc error: {body['error']}")
