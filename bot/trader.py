@@ -168,7 +168,7 @@ def _note_no_price(position: dict) -> None:
             pass
 
 
-_last_429_log = 0.0
+_last_429_log: float | None = None  # monotonic time of the last 429 warning (None = never)
 
 
 async def get_token_price(token_address: str, bonding_curve: str | None = None) -> float | None:
@@ -216,8 +216,11 @@ async def _jupiter_price(token_address: str) -> float | None:
             })
             if resp.status_code == 429:
                 import time
-                if time.monotonic() - _last_429_log > 60:
-                    _last_429_log = time.monotonic()
+                now = time.monotonic()
+                # None sentinel: a fresh machine's monotonic clock can read under 60s,
+                # so "0.0 = never" would suppress the first warning (seen in CI).
+                if _last_429_log is None or now - _last_429_log > 60:
+                    _last_429_log = now
                     state.log("WARN", "Jupiter rate limit (429) on price polls. Keyless tier is 0.5 req/s; "
                                       "set JUPITER_API_KEY. Treating as no price this tick.")
                 return None

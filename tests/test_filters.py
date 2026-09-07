@@ -151,10 +151,10 @@ class TestJupiterHeadersAnd429(unittest.TestCase):
         import httpx
         import bot.trader as trader
         import bot.state as state
-        trader._last_429_log = 0.0
+        trader._last_429_log = None
         transport = httpx.MockTransport(lambda req: httpx.Response(429, json={"error": "[API Gateway] Too many requests"}))
         state._logs.clear()
-        with mock.patch.object(trader, "HTTP_TRANSPORT", transport):
+        with mock.patch.object(trader, "HTTP_TRANSPORT", transport), mock.patch("time.monotonic", return_value=5.0):
             self.assertIsNone(asyncio.run(trader._jupiter_price("Mint")))
             self.assertIsNone(asyncio.run(trader._jupiter_price("Mint")))
         warns = [l for l in state.get_logs() if "429" in l["msg"]]
