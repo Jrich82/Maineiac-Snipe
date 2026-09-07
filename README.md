@@ -29,7 +29,7 @@ Honest state of the repo as of the merge of [PR #11](https://github.com/Jrich82/
 - **Copy trading is off by default and cannot fire if enabled.** The copier reads `accountKeys` from a `logsNotification` that does not carry it and looks for `outputMint` in program logs where it does not appear. If those two parses were fixed without a per-wallet budget it would blind-buy 0.5 SOL on every swap, sells included, of a watched wallet. It is not started unless `COPY_TRADING_ENABLED=true`.
 - **Alpha auto-snipe is unreachable at default thresholds** (alpha candidates score about 20 plus `alpha_score × 5`).
 - **The live path has not been run against mainnet.** Every live-path test runs against fakes. Test it with a tiny amount first.
-- **The bonding-curve account decoding has not been checked against a live account.** Spot-check one `candidate_path` row against Solscan on the first run.
+- **The bonding-curve account decoding has not been checked against a live account.** Run `python scripts/verify_curve_decode.py` once on the first day; it derives the PDA, decodes the live account, and compares to PumpPortal's market cap.
 - Jupiter's keyless tier is throttled to 0.5 requests/second and `/swap/v1` is marked unmaintained. `JUPITER_API_KEY` is now sent when set, 429s are logged instead of swallowed, and the endpoint URLs can be overridden for Swap V2. Open positions still on their bonding curve are priced from the curve account, not Jupiter, so the throttle no longer affects stop-losses on fresh tokens; graduated tokens still use Jupiter.
 - Learner recommendations, per-wallet adjustments, and hour/day-of-week buckets fit noise at their current sample floors; treat `GET /learning` as descriptive, not prescriptive.
 
@@ -78,6 +78,7 @@ maineiac-snipe/
 │   ├── database.py       ← SQLite storage for trades, positions, wallets, decisions
 │   ├── limits.py         ← Hard loss caps (per-buy, exposure, daily loss)
 │   ├── journal.py        ← Decision record + forward price path + summary CLI
+│   ├── sweep.py          ← Exit-rule sweep over journaled paths (curve-math fills)
 │   ├── settlement.py     ← Live tx send / confirm / fill readback / reconciler
 │   ├── risk_governor.py  ← Drawdown / loss-streak brake on auto entries
 │   ├── digest.py         ← Periodic Telegram learning digest
@@ -85,7 +86,9 @@ maineiac-snipe/
 ├── api/
 │   ├── server.py         ← FastAPI server (REST API + background tasks)
 │   └── security.py       ← Request gate (host, JSON-only, bearer token)
-├── tests/                ← 123 offline tests (run: python -m unittest discover -s tests)
+├── scripts/
+│   └── verify_curve_decode.py ← one-command live check of the bonding-curve decoder
+├── tests/                ← offline tests (run: python -m unittest discover -s tests)
 ├── review/agents/        ← Five panel reports behind REVIEW.md
 ├── .github/workflows/    ← CI: runs the test suite on every push
 ├── fixtures/
@@ -287,6 +290,27 @@ python -m bot.journal --export paths.csv   # for your own analysis
 ```
 
 `GET /journal/summary` shows, per checkpoint, the fraction of launches that reached 1.5x, 2x, 2.35x or fell to 0.824x, 0.5x, 0.2x of the launch price, plus how many curves completed (graduated) or disappeared. 2.35x and 0.824x are what the default TP/SL actually require after the 15% slippage haircut on both legs.
+
+### Exit-rule sweep
+
+Once the journal has a few hundred paths, sweep exit rules over them instead of guessing:
+
+```powershell
+python -m bot.sweep                       # default grid: TP × SL × trailing × time-stop × partial, ranked by median then p10
+python -m bot.sweep --size 0.5 --hours 72
+python -m bot.sweep --export sweep.csv
+```
+
+Entry is simulated at the first checkpoint after the launch message (+30s by default) with the bonding curve's own constant-product math, so price impact for your size and the pump.fun fee are real rather than a flat haircut. A checkpoint whose curve account has vanished counts as a total loss. Rules are only evaluated at checkpoints, so the numbers are a lower bound on how often TP and SL would trigger, not a tick-level backtest. Every assumption is printed with the table. Use it to answer one question: is there any exit rule whose **median** trade is positive at the observed base rate? If not, no entry filter fixes that.
+
+### Verify the curve decoder (once, on a machine with RPC access)
+
+```powershell
+python scripts/verify_curve_decode.py            # newest pump.fun candidate in the journal
+python scripts/verify_curve_decode.py --mint <mint>
+```
+
+Derives the bonding-curve PDA from the mint, compares it to the key PumpPortal reported, decodes the live account, and prints reserves, price, and market cap next to PumpPortal's `marketCapSol`. Both curve pricing in the trader and every journal checkpoint depend on this decoder, and it could not be checked against a live account from the review sandbox.
 
 ## Live execution: pending → sent → open
 
