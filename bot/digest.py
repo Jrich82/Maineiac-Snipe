@@ -162,7 +162,12 @@ def build_digest_payload(
     if closed_rows is None:
         try:
             from bot import database as db
-            closed_rows = db.get_joined_closed_trades(limit=500)
+            from bot import config as _cfg
+            closed_rows = db.get_joined_closed_trades(
+                limit=500,
+                mode="paper" if _cfg.is_paper_mode() else "live",
+                include_sim=bool(getattr(_cfg, "LEARNING_INCLUDE_SIM", False)),
+            )
         except Exception:
             closed_rows = []
 

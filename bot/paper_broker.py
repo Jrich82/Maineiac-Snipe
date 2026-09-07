@@ -13,6 +13,9 @@ from __future__ import annotations
 import httpx
 from datetime import datetime
 
+# Test seam: httpx.MockTransport serving recorded Jupiter JSON
+HTTP_TRANSPORT: httpx.AsyncBaseTransport | None = None
+
 from bot.config import (
     BUY_AMOUNT_SOL, SLIPPAGE_PERCENT, SOL_MINT,
     JUPITER_QUOTE_URL, PAPER_STARTING_SOL, is_paper_mode,
@@ -108,7 +111,7 @@ class PaperBroker:
             return None
         slippage_bps = int(SLIPPAGE_PERCENT * 100)
         try:
-            async with httpx.AsyncClient(timeout=8) as client:
+            async with httpx.AsyncClient(timeout=8, transport=HTTP_TRANSPORT) as client:
                 resp = await client.get(JUPITER_QUOTE_URL, params={
                     "inputMint": SOL_MINT,
                     "outputMint": token_address,
@@ -130,7 +133,7 @@ class PaperBroker:
             return None
         slippage_bps = int(SLIPPAGE_PERCENT * 100)
         try:
-            async with httpx.AsyncClient(timeout=8) as client:
+            async with httpx.AsyncClient(timeout=8, transport=HTTP_TRANSPORT) as client:
                 resp = await client.get(JUPITER_QUOTE_URL, params={
                     "inputMint": token_address,
                     "outputMint": SOL_MINT,
@@ -144,16 +147,6 @@ class PaperBroker:
                 return int(data["outAmount"]) / 1e9
         except Exception:
             return None
-
-    def _fallback_buy_tokens(self, amount_sol: float) -> float:
-        """Offline / no-liquidity fallback: invent a fill at 1e6 tokens per SOL."""
-        return amount_sol * 1_000_000
-
-    def _fallback_sell_sol(self, tokens_amount: float, entry_price: float) -> float:
-        """Offline sell fallback using last known entry price."""
-        if entry_price <= 0:
-            return tokens_amount / 1_000_000
-        return tokens_amount * entry_price
 
     # ── Trading ────────────────────────────────────────────
 
@@ -175,10 +168,12 @@ class PaperBroker:
             return None
 
         quoted = await self._jupiter_buy_quote(address, buy_sol)
-        used_fallback = quoted is None
-        if used_fallback:
-            quoted = self._fallback_buy_tokens(buy_sol)
-            state.log("INFO", f"[PAPER] {symbol} — Jupiter quote unavailable, using fallback price")
+        if quoted is None or quoted <= 0:
+            # No route = no trade. (The old fallback invented a fill at 1e6 tokens/SOL,
+            # which then read as -100% on the first real quote and poisoned learning.)
+            state.log("WARN", f"[PAPER] {symbol} — no Jupiter route/quote; refusing paper buy")
+            return None
+        used_fallback = False
 
         tokens_out = apply_buy_slippage(float(quoted), SLIPPAGE_PERCENT)
         if tokens_out <= 0:
@@ -232,19 +227,19 @@ class PaperBroker:
         self.ensure_loaded()
         address = position["address"]
         symbol = position.get("symbol", "???")
-        held = float(self._tokens.get(address, {}).get("balance", 0) or position.get("tokens_out", 0))
+        # Balance is the only source of truth: a zero balance means nothing to
+        # sell, never "sell what the position says" (that re-sold closed positions).
+        held = float(self._tokens.get(address, {}).get("balance", 0) or 0)
         tokens_to_sell = int(held * (pct / 100.0)) if held >= 1 else held * (pct / 100.0)
         if tokens_to_sell <= 0:
             state.log("WARN", f"[PAPER] {symbol} — no paper tokens to sell")
             return None
 
         quoted_sol = await self._jupiter_sell_quote(address, tokens_to_sell)
-        used_fallback = quoted_sol is None
-        if used_fallback:
-            quoted_sol = self._fallback_sell_sol(
-                tokens_to_sell, float(position.get("entry_price", 0) or 0)
-            )
-            state.log("INFO", f"[PAPER] {symbol} — sell quote unavailable, using fallback price")
+        if quoted_sol is None:
+            state.log("WARN", f"[PAPER] {symbol} — no Jupiter sell route/quote; keeping position")
+            return None
+        used_fallback = False
 
         sol_out = apply_sell_slippage(float(quoted_sol), SLIPPAGE_PERCENT)
         exit_price = sol_out / tokens_to_sell if tokens_to_sell > 0 else 0.0
@@ -274,6 +269,13 @@ class PaperBroker:
             "quote_fallback": used_fallback,
             "won": pnl_sol > 0,
         }
+
+    def reset_for_tests(self):
+        """Forget in-memory balances so the next call reloads from the (test) DB."""
+        self._sol = PAPER_STARTING_SOL
+        self._starting_sol = PAPER_STARTING_SOL
+        self._tokens = {}
+        self._loaded = False
 
     # ── Account views ──────────────────────────────────────
 

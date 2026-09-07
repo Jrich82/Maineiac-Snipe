@@ -113,6 +113,54 @@ RISK_SIZE_MULTIPLIER_FLOOR = float(os.getenv("RISK_SIZE_MULTIPLIER_FLOOR", "0.25
 RISK_MAX_OPEN_POSITIONS = int(os.getenv("RISK_MAX_OPEN_POSITIONS", "5"))
 RISK_STRESSED_MAX_OPEN = int(os.getenv("RISK_STRESSED_MAX_OPEN", "1"))
 
+# Hard loss limits — enforced in sniper.execute_snipe for every entry path
+# (auto, alpha, copy, manual) before the paper/live branch. These cannot be
+# disabled: a missing, zero, or negative value falls back to the default.
+def _positive_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "")
+    try:
+        val = float(raw) if raw.strip() else default
+    except ValueError:
+        val = default
+    if val <= 0:
+        print(f"[CONFIG] {name}={raw!r} is not a positive number; using default {default}")
+        val = default
+    return val
+
+MAX_POSITION_SOL       = _positive_float("MAX_POSITION_SOL", 1.0)   # per single buy
+MAX_TOTAL_EXPOSURE_SOL = _positive_float("MAX_TOTAL_EXPOSURE_SOL", 2.0)  # sum of open positions + new buy
+MAX_DAILY_LOSS_SOL     = _positive_float("MAX_DAILY_LOSS_SOL", 1.0)  # realized loss per UTC day
+
+# API security. Token is required on every mutating request. Leave blank to
+# have the server generate one into data/api_token on first run.
+API_TOKEN = os.getenv("API_TOKEN", "").strip()
+API_ALLOWED_HOSTS = [
+    h.strip().lower() for h in os.getenv("API_ALLOWED_HOSTS", "localhost,127.0.0.1,::1").split(",") if h.strip()
+]
+
+# Journal: decision record for every candidate + forward price path from the
+# bonding-curve account (see bot/journal.py). Records only; never trades.
+JOURNAL_ENABLED = os.getenv("JOURNAL_ENABLED", "true").lower() == "true"
+JOURNAL_DIR = os.getenv("JOURNAL_DIR", "")  # default: data/journal
+PATH_CHECKPOINTS_SECONDS = os.getenv("PATH_CHECKPOINTS_SECONDS", "30,60,300,900,3600")
+PATH_LOG_SAMPLE_RATE = float(os.getenv("PATH_LOG_SAMPLE_RATE", "1.0"))  # fraction of non-sniped candidates tracked
+PATH_TICK_SECONDS = int(os.getenv("PATH_TICK_SECONDS", "5"))
+PATH_GRACE_SECONDS = int(os.getenv("PATH_GRACE_SECONDS", "120"))
+PATH_LOG_MAX_OPEN = int(os.getenv("PATH_LOG_MAX_OPEN", "2000"))
+# Trader: after this many minutes with no price for an open position, mark it
+# STRANDED (logged CRITICAL + Telegram). The position is kept, not sold.
+NO_PRICE_STRANDED_MINUTES = int(os.getenv("NO_PRICE_STRANDED_MINUTES", "30"))
+
+# Live execution settlement (bot/settlement.py)
+CONFIRM_TIMEOUT_SECONDS = float(os.getenv("CONFIRM_TIMEOUT_SECONDS", "30"))   # bounded wait per tx
+CONFIRM_POLL_SECONDS = float(os.getenv("CONFIRM_POLL_SECONDS", "1.0"))
+RECONCILE_GIVE_UP_MINUTES = float(os.getenv("RECONCILE_GIVE_UP_MINUTES", "10"))  # unknown sig this old = dropped
+
+# sim_replay rows are excluded from the learner, risk governor, digest, and
+# analytics unless this is true. Keep false unless you deliberately want
+# synthetic outcomes to steer live thresholds.
+LEARNING_INCLUDE_SIM = os.getenv("LEARNING_INCLUDE_SIM", "false").lower() == "true"
+
 # Periodic Telegram learning digest (reuses TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)
 LEARNING_DIGEST_ENABLED = os.getenv("LEARNING_DIGEST_ENABLED", "true").lower() == "true"
 LEARNING_DIGEST_HOURS = float(os.getenv("LEARNING_DIGEST_HOURS", "24"))  # stats window + default cadence

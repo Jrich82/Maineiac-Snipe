@@ -646,17 +646,31 @@ async def process_alpha_items(
         except Exception:
             pass
         if not _allow:
-            print(f"[ALPHA] Auto-snipe paused — source {token.get('source')} on learning cooldown")
+            decision, why = "SKIP_COOLDOWN", f"source {token.get('source')} on learning cooldown"
         elif not _gov_allow:
-            print(f"[ALPHA] Auto-snipe paused — risk governor: {_gov_reason}")
-        elif AUTO_SNIPE and score >= gate and snipe_callback:
-            if not state.is_active():
-                print(f"[ALPHA] Bot paused — skipping auto-snipe of {token['symbol']}")
-                continue
+            decision, why = "SKIP_GOVERNOR", _gov_reason
+        elif not AUTO_SNIPE:
+            decision, why = "SKIP_AUTO_OFF", "AUTO_SNIPE=false"
+        elif score < gate:
+            decision, why = "SKIP_BELOW_GATE", f"score {score} < gate {gate}"
+        elif not snipe_callback:
+            decision, why = "SKIP_NO_CALLBACK", "no snipe callback"
+        elif not state.is_active():
+            decision, why = "SKIP_PAUSED", "bot paused"
+        else:
+            decision, why = "SNIPE", ""
+        try:
+            from bot import journal
+            journal.record_candidate(token, decision=decision, block_reason=why, gate=gate)
+        except Exception:
+            pass
+        if decision == "SNIPE":
             print(f"[ALPHA] Auto-sniping {token['symbol']} (score {score})")
             result = await snipe_callback(token)
             if result:
                 stats["sniped"] += 1
+        elif decision in ("SKIP_COOLDOWN", "SKIP_GOVERNOR", "SKIP_PAUSED"):
+            print(f"[ALPHA] Auto-snipe skipped — {why}")
 
     return stats
 

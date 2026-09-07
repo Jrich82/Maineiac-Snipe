@@ -7,6 +7,7 @@ A fast, automated Solana memecoin sniper bot with real-time scanner, safety scor
 | Feature | Description |
 |---|---|
 | 📄 **Paper Trading** | Simulated buys/sells with Jupiter quotes — default ON, no PRIVATE_KEY needed |
+| **Confirmed Execution** | Live buys/sells are confirmed on-chain and filled from the transaction, with a reconciler for anything left in flight |
 | 🔍 **Pump.fun Scanner** | Real-time new token detection via WebSocket |
 | 📊 **Smart Scoring** | 0-100 safety score with holder concentration, deployer history, token age |
 | ⚡ **Auto Sniper** | Buys via Jupiter swap when score threshold is met |
@@ -68,7 +69,7 @@ pip install -r requirements.txt
 
 ### 3. Run the bot + API
 ```powershell
-uvicorn api.server:app --reload --port 8000
+uvicorn api.server:app --host 127.0.0.1 --port 8000
 ```
 
 ### 4. Run the dashboard (separate terminal)
@@ -140,13 +141,17 @@ Enable ALPHA_ENABLED=true to poll **maineiac-alpha** (ALPHA_BASE_URL, default ht
 |---|---|---|
 | GET | `/status` | Bot status and session stats |
 | GET | `/alpha` | Alpha poll stats (if enabled) |
+| GET | `/limits` | Hard loss caps and current headroom |
+| GET | `/decisions` | Journal: every candidate seen, decision, raw PumpPortal fields |
+| GET | `/decisions/{id}` | One decision plus its forward price path |
+| GET | `/journal/summary` | Base rate: price(t)/price(0) distribution per checkpoint |
 | GET | `/tokens` | Live token feed |
 | GET | `/positions` | Open positions |
 | GET | `/logs` | Activity log |
 | GET | `/analytics` | Win rate, PnL, best/worst trade |
 | GET | `/trades` | Trade history |
 | GET | `/wallets` | Watched wallets |
-| POST | `/bot/toggle` | Pause/resume bot |
+| POST | `/bot/toggle` | Pause/resume bot (token required) |
 | POST | `/snipe` | Manual snipe |
 | POST | `/positions/{addr}/close` | Close a position |
 | POST | `/wallets/watch` | Add copy-trade wallet |
@@ -170,7 +175,7 @@ Paper mode is **ON by default**. The bot simulates buys/sells using Jupiter quot
 # PAPER_STARTING_SOL=10
 # CONFIRM_LIVE=
 
-uvicorn api.server:app --reload --port 8000
+uvicorn api.server:app --host 127.0.0.1 --port 8000
 ```
 
 ### Enable live trading (dual confirmation required)
@@ -210,7 +215,7 @@ ALPHA_MIN_SCORE=2.0
 ALPHA_SCORE_BOOST=5
 
 # 3) Restart Snipe (paper mode stays default)
-uvicorn api.server:app --reload --port 8000
+uvicorn api.server:app --host 127.0.0.1 --port 8000
 ```
 
 ### Status
@@ -222,8 +227,55 @@ uvicorn api.server:app --reload --port 8000
 python -m unittest tests.test_alpha_source -v
 ```
 
+## Journal: the instrument
+
+The bot records **every candidate it sees, bought or not**, so any entry or exit rule can be evaluated against the real base rate without trading it.
+
+- `decisions` table: one row per candidate at the moment it is scored, with the raw PumpPortal `newToken` fields (`traderPublicKey`, `initialBuy`, `solAmount`, `vSolInBondingCurve`, `vTokensInBondingCurve`, `bondingCurveKey`, `uri`, ...), the score arithmetic and gate, the decision (`SNIPE`, `SKIP_BELOW_GATE`, `SKIP_AUTO_OFF`, `SKIP_PAUSED`, `SKIP_COOLDOWN`, `SKIP_GOVERNOR`), and the result of any snipe attempt. A `decision_id` is carried into the position, `trade_features`, and every later event.
+- `candidate_path` table: the bonding-curve reserves and price at `PATH_CHECKPOINTS_SECONDS` (default +30s, +1m, +5m, +15m, +60m) for every tracked candidate, read directly from the curve account with one `getMultipleAccounts` call per tick. Checkpoint 0 is the WebSocket message itself.
+- `data/journal/events.jsonl`: append-only event stream (`candidate`, `snipe_result`, `sell`, `sell_failed`, `stranded`) keyed by `decision_id`. This is the 2am record.
+- An open position with no price for `NO_PRICE_STRANDED_MINUTES` is marked **STRANDED** (CRITICAL log, Telegram, persisted). It is kept, not sold, but it is no longer an invisible hold.
+
+Recommended first run: two to four weeks in paper mode with `AUTO_SNIPE=false`, then:
+
+```powershell
+python -m bot.journal --summary            # base rate per checkpoint
+python -m bot.journal --summary --hours 24
+python -m bot.journal --export paths.csv   # for your own analysis
+```
+
+`GET /journal/summary` shows, per checkpoint, the fraction of launches that reached 1.5x, 2x, 2.35x or fell to 0.824x, 0.5x, 0.2x of the launch price, plus how many curves completed (graduated) or disappeared. 2.35x and 0.824x are what the default TP/SL actually require after the 15% slippage haircut on both legs.
+
+## Live execution: pending → sent → open
+
+Live buys and sells no longer trust the quote. The position row is written as `pending` **before** the transaction is broadcast, updated to `sent` with the signature, and only becomes `open` after `getSignatureStatuses` reports confirmation; the real token amount and SOL spent are then read from the transaction's pre/post balances (`fill_source: chain`), falling back to the quote if the transaction cannot be fetched. Sells follow the same path (`closing_sent`), and realized PnL comes from the SOL the wallet actually received. Anything left mid-flight by a timeout, crash, or restart is finished by a reconciler that runs on every trader tick and at startup.
+
+Other execution guarantees added at the same time:
+
+- Exactly one seller can claim a position. The trader's stop-loss and the dashboard's Close button can no longer both sell it.
+- A position is sold only in the mode it was opened in. If you switch `PAPER_MODE` with positions open, the bot pauses auto-trading at startup and says so.
+- The dedup set survives restarts and is claimed before the first network call, so two sources cannot both buy the same mint.
+- Paper mode refuses to buy or sell when Jupiter has no route instead of inventing a fill.
+- Sim-replay rows are excluded from the learner, risk governor, digest, and analytics unless `LEARNING_INCLUDE_SIM=true`.
+- Every trading-core file now has offline tests, and they run in GitHub Actions on every push.
+
+## Hard loss limits and API token
+
+Three caps are enforced on **every** buy, from every source, in paper and live mode, before the order is placed. They are separate from the learning-driven risk governor and cannot be switched off (a zero, negative, or missing value falls back to the default):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MAX_POSITION_SOL` | 1.0 | Largest single buy. `POST /snipe` rejects a larger `amount_sol` with 400. |
+| `MAX_TOTAL_EXPOSURE_SOL` | 2.0 | Open positions (same mode) plus the new buy may not exceed this. |
+| `MAX_DAILY_LOSS_SOL` | 1.0 | Once realized SELL PnL for the UTC day reaches this loss, no buys until 00:00 UTC. Persisted in the trades table, so a restart does not reset it. |
+
+`GET /limits` shows the caps and remaining headroom. A blocked buy is logged as `WARN ... blocked by hard limits: <reason>`.
+
+The API is local-only and every `POST`/`DELETE` requires `Authorization: Bearer <API_TOKEN>` plus `Content-Type: application/json`. Set `API_TOKEN` in `.env`, or leave it blank and the server generates one into `data/api_token` on first start. The dashboard dev proxy (`dashboard/vite.config.js`) reads the token from either place and injects it, so the browser never holds it. Requests whose `Host` is not in `API_ALLOWED_HOSTS` are refused. Manual Snipe and Close buttons ask for confirmation, and say so when the bot is in live mode.
+
 ## ⚠️ Safety
 - Start with 0.1-0.5 SOL while testing
+- Keep `MAX_TOTAL_EXPOSURE_SOL` and `MAX_DAILY_LOSS_SOL` at or below what you are prepared to lose in a day
 - Keep PAPER_MODE=true until you are ready for real funds
 - Live requires PAPER_MODE=false AND CONFIRM_LIVE=YES
 - Use DEVNET_MODE=true as an extra dry-run when live is enabled

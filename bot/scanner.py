@@ -20,6 +20,7 @@ from bot.config import PUMP_WS_URL, AUTO_SNIPE, MIN_SCORE
 from bot.filters import score_token
 from bot import state
 from bot.notifications import notify_high_score_token
+from bot import journal
 
 async def run_scanner(snipe_callback=None):
     """
@@ -81,6 +82,12 @@ async def handle_token(msg: dict, ws, snipe_callback):
         "timestamp": datetime.utcnow().isoformat(),
         "source":   "pump.fun",
     }
+    # Raw PumpPortal fields, kept verbatim for the journal (the scorer ignores them today)
+    raw = {k: msg.get(k) for k in (
+        "signature", "mint", "traderPublicKey", "txType", "initialBuy", "solAmount",
+        "bondingCurveKey", "vTokensInBondingCurve", "vSolInBondingCurve", "marketCapSol",
+        "uri", "pool",
+    )}
 
     score, reasons = score_token(token)
     token["filter_score"] = score
@@ -124,16 +131,28 @@ async def handle_token(msg: dict, ws, snipe_callback):
         _gov_allow, _gov_reason, _ = check_before_buy(auto=True)
     except Exception:
         pass
+    # Decide, then journal the decision with the raw message before acting.
     if not _allow:
-        print(f"[SCANNER] Auto-snipe paused — source {token.get('source')} on learning cooldown")
+        decision, why = "SKIP_COOLDOWN", f"source {token.get('source')} on learning cooldown"
     elif not _gov_allow:
-        print(f"[SCANNER] Auto-snipe paused — risk governor: {_gov_reason}")
-    elif AUTO_SNIPE and score >= gate and snipe_callback:
-        if not state.is_active():
-            print(f"[SCANNER] Bot paused — skipping auto-snipe of {token['symbol']}")
-            return
+        decision, why = "SKIP_GOVERNOR", _gov_reason
+    elif not AUTO_SNIPE:
+        decision, why = "SKIP_AUTO_OFF", "AUTO_SNIPE=false"
+    elif score < gate:
+        decision, why = "SKIP_BELOW_GATE", f"score {score} < gate {gate}"
+    elif not snipe_callback:
+        decision, why = "SKIP_NO_CALLBACK", "no snipe callback"
+    elif not state.is_active():
+        decision, why = "SKIP_PAUSED", "bot paused"
+    else:
+        decision, why = "SNIPE", ""
+    journal.record_candidate(token, decision=decision, block_reason=why, gate=gate, raw=raw)
+
+    if decision == "SNIPE":
         print(f"[SCANNER] Auto-sniping {token['symbol']} (score {score})")
         await snipe_callback(token)
+    elif decision in ("SKIP_COOLDOWN", "SKIP_GOVERNOR", "SKIP_PAUSED"):
+        print(f"[SCANNER] Auto-snipe skipped — {why}")
 
 
 if __name__ == "__main__":

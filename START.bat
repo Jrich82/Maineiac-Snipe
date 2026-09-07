@@ -5,7 +5,7 @@ echo ================================
 echo.
 
 REM Start the bot API in a new window
-start "Maineiac Bot" cmd /k "cd /d %~dp0 && python -m uvicorn api.server:app --reload --port 8000"
+start "Maineiac Bot" cmd /k "cd /d %~dp0 && python -m uvicorn api.server:app --host 127.0.0.1 --port 8000"
 
 REM Wait 3 seconds for bot to start
 timeout /t 3 /nobreak > nul

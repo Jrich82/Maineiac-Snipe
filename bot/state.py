@@ -18,37 +18,93 @@ from bot.database import (
 )
 from bot.config import is_paper_mode, PAPER_STARTING_SOL
 
-# ── Initialize the database on import ──────────────────────
-init_db()
+# ── In-memory stores. Nothing touches the database at import time; call
+#    load() once at startup (api.server lifespan does) to restore persisted
+#    positions and wallets. Tests call reset_for_tests().
+_tokens = deque(maxlen=50)              # live token feed (last 50 seen)
+_positions: dict = {}                   # {token_address: position_dict}
+_logs = deque(maxlen=200)               # activity log (last 200 lines)
+_watched_wallets: set = set()           # copy-trading wallets
+_loaded = False
 
-# ── Live token feed (last 50 tokens seen) ──────────────────
-_tokens = deque(maxlen=50)
 
-# ── Open positions {token_address: position_dict} ──────────
-_positions = {}
-for _pos in load_all_positions():
-    _positions[_pos["address"]] = _pos
+def _fresh_status() -> dict:
+    return {
+        "active": True,
+        "started_at": datetime.utcnow().isoformat(),
+        "trades_today": 0,
+        "wins": 0,
+        "losses": 0,
+        "total_pnl_sol": 0.0,
+    }
 
-# ── Activity log (last 200 log lines) ──────────────────────
-_logs = deque(maxlen=200)
 
-# ── Bot status ─────────────────────────────────────────────
-_status = {
-    "active": True,
-    "started_at": datetime.utcnow().isoformat(),
-    "trades_today": 0,
-    "wins": 0,
-    "losses": 0,
-    "total_pnl_sol": 0.0,
-}
+_status = _fresh_status()
 
-# ── Copy trading watched wallets (loaded from DB) ──────────
-_watched_wallets = set(load_all_wallets())
 
-if _positions:
-    print(f"[STATE] ♻️ Restored {len(_positions)} open positions from database")
-if _watched_wallets:
-    print(f"[STATE] ♻️ Restored {len(_watched_wallets)} watched wallets from database")
+def load() -> dict:
+    """
+    Initialize the database and restore positions + wallets. Idempotent.
+    Also seeds the sniper's dedup set from open positions and refuses to
+    auto-trade when a restored position's mode disagrees with the current
+    mode (a paper position under live config, or the reverse).
+    """
+    global _loaded
+    init_db()
+    _positions.clear()
+    for _pos in load_all_positions():
+        _positions[_pos["address"]] = _pos
+    _watched_wallets.clear()
+    _watched_wallets.update(load_all_wallets())
+    _loaded = True
+
+    summary = {"positions": len(_positions), "wallets": len(_watched_wallets),
+               "inflight": 0, "mode_mismatch": 0, "stranded": 0}
+    if _positions:
+        print(f"[STATE] ♻️ Restored {len(_positions)} open positions from database")
+    if _watched_wallets:
+        print(f"[STATE] ♻️ Restored {len(_watched_wallets)} watched wallets from database")
+
+    try:
+        from bot import sniper
+        sniper.seed_sniped(_positions.keys())
+    except Exception:
+        pass
+
+    paper_now = is_paper_mode()
+    for pos in _positions.values():
+        if pos.get("status") in ("pending", "sent", "closing_sent"):
+            summary["inflight"] += 1
+            log("WARN", f"{pos.get('symbol')} restored with status={pos.get('status')} — reconciler will resolve it")
+        if pos.get("stranded_at"):
+            summary["stranded"] += 1
+        if bool(pos.get("paper", paper_now)) != paper_now:
+            summary["mode_mismatch"] += 1
+    if summary["mode_mismatch"]:
+        _status["active"] = False
+        log("CRITICAL",
+            f"{summary['mode_mismatch']} restored position(s) were opened in "
+            f"{'LIVE' if paper_now else 'PAPER'} mode but the bot is now in "
+            f"{'PAPER' if paper_now else 'LIVE'} mode. Auto-trading PAUSED until they are closed "
+            f"in their own mode or removed.")
+    return summary
+
+
+def reset_for_tests() -> None:
+    """Clear every in-memory store (does not touch the database)."""
+    global _status, _loaded
+    _tokens.clear()
+    _positions.clear()
+    _logs.clear()
+    _watched_wallets.clear()
+    _status = _fresh_status()
+    _loaded = False
+    try:
+        from bot import sniper
+        sniper.reset_for_tests()
+    except Exception:
+        pass
+
 
 # ── Alpha signal poll stats ────────────────────────────────
 _alpha = {
@@ -72,43 +128,105 @@ def get_tokens() -> list:
     return list(_tokens)
 
 
-# ── Positions (now persisted to SQLite) ────────────────────
+# ── Positions (persisted to SQLite) ─────────────────────────
+# Position status: "open" (default; paper and confirmed live), "pending"
+# (live row written before the send), "sent" (broadcast, awaiting
+# confirmation), "closing_sent" (sell broadcast, awaiting confirmation).
+# The trader only prices/sells positions whose status is "open".
+
+def _write_open_position(position: dict) -> None:
+    """One transaction: position row + BUY trade row + entry features."""
+    from bot.database import _get_connection
+    from bot.learner import record_entry_from_position
+    conn = _get_connection()
+    try:
+        save_position(position, conn=conn)
+        save_trade(
+            token_address=position["address"],
+            symbol=position.get("symbol", "???"),
+            name=position.get("name", ""),
+            side="BUY",
+            amount_sol=position.get("amount_sol", 0),
+            tokens_amount=position.get("tokens_out", 0),
+            price=position.get("entry_price", 0),
+            tx_sig=position.get("tx_sig", ""),
+            score=position.get("score", 0),
+            is_paper=bool(position.get("paper")),
+            conn=conn,
+        )
+        try:
+            record_entry_from_position(position, conn=conn)
+        except Exception:
+            pass
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def add_position(position: dict):
-    """Add a new position to memory AND save to database."""
+    """Add a new OPEN position to memory and, atomically, to the database."""
     addr = position["address"]
-    position["created_at"] = datetime.utcnow().isoformat()
+    position.setdefault("created_at", datetime.utcnow().isoformat())
     if "paper" not in position:
         position["paper"] = is_paper_mode()
+    position["status"] = "open"
+    _positions[addr] = position
+    _write_open_position(position)
+    mode = "PAPER" if position.get("paper") else "LIVE"
+    log("BUY", f"[{mode}] {position['symbol']} — {position['amount_sol']} SOL @ {position['entry_price']:.8f}")
+
+
+def add_pending(position: dict):
+    """Persist a live buy intent BEFORE the transaction is sent (no trade row yet)."""
+    addr = position["address"]
+    position.setdefault("created_at", datetime.utcnow().isoformat())
+    position["paper"] = False
+    position["status"] = "pending"
     _positions[addr] = position
     save_position(position)
 
-    save_trade(
-        token_address=addr,
-        symbol=position.get("symbol", "???"),
-        name=position.get("name", ""),
-        side="BUY",
-        amount_sol=position.get("amount_sol", 0),
-        tokens_amount=position.get("tokens_out", 0),
-        price=position.get("entry_price", 0),
-        tx_sig=position.get("tx_sig", ""),
-        score=position.get("score", 0),
-        is_paper=bool(position.get("paper")),
-    )
 
-    # Persist structured entry features for the learning loop
-    try:
-        from bot.learner import record_entry_from_position
-        record_entry_from_position(position)
-    except Exception:
-        pass
+def finalize_pending(address: str, updates: dict):
+    """A pending/sent live buy confirmed: apply the real fill and write the trade + features."""
+    pos = _positions.get(address)
+    if pos is None:
+        return None
+    pos.update(updates)
+    pos["status"] = "open"
+    _write_open_position(pos)
+    log("BUY", f"[LIVE] {pos.get('symbol')} — {pos.get('amount_sol')} SOL @ {float(pos.get('entry_price') or 0):.8f} "
+               f"(fill: {pos.get('fill_source', 'quote')})")
+    return pos
 
-    mode = "PAPER" if position.get("paper") else "LIVE"
-    log("BUY", f"[{mode}] {position['symbol']} — {position['amount_sol']} SOL @ {position['entry_price']:.8f}")
+
+def mark_closing(address: str):
+    """
+    Claim a position for selling. Returns the position, or None if it is
+    absent, already being closed, or not in a sellable state. Synchronous so
+    two concurrent sellers cannot both pass.
+    """
+    pos = _positions.get(address)
+    if pos is None or pos.get("closing") or pos.get("status", "open") != "open":
+        return None
+    pos["closing"] = True
+    return pos
+
+
+def clear_closing(address: str):
+    pos = _positions.get(address)
+    if pos is not None:
+        pos.pop("closing", None)
+
 
 def update_position(address: str, updates: dict):
     """Update a position in memory AND database."""
     if address in _positions:
         _positions[address].update(updates)
+        if any(k in updates for k in ("stranded_at", "status", "tx_sig", "sell_tx_sig", "tokens_out", "entry_price")):
+            save_position(_positions[address])
         if "current_price" in updates:
             update_position_price(
                 address,

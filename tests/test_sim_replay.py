@@ -34,6 +34,8 @@ os.environ["LEARNING_MAX_WALLET_SOFT_ADJUST"] = "8"
 os.environ["SIM_REPLAY_TRADES"] = "12"
 os.environ["SIM_SEED"] = "99"
 os.environ["SIM_REPLAY_BUY_SOL"] = "0.5"
+# This suite exercises sim rows as learner input, which is opt-in since Action 4
+os.environ["LEARNING_INCLUDE_SIM"] = "true"
 
 
 class TestSimReplay(unittest.TestCase):
@@ -43,6 +45,7 @@ class TestSimReplay(unittest.TestCase):
 
         import bot.database as db
         import bot.config as cfg
+        cfg.LEARNING_INCLUDE_SIM = True  # opt in: this suite tests sim rows as learner input
 
         self.db = db
         self.cfg = cfg

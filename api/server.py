@@ -7,6 +7,10 @@ The dashboard makes HTTP requests here to get live data and send commands.
 Endpoints:
   GET  /status          → bot status, P&L, trade count, paper vs live
   GET  /risk            → risk governor: drawdown, streak, size, cooldown
+  GET  /limits          → hard caps: per-buy, total exposure, daily loss
+  GET  /decisions       → journal: every candidate seen, with decision + raw fields
+  GET  /decisions/{id}  → one decision + its forward price path
+  GET  /journal/summary → base rate: price(t)/price(0) distribution per checkpoint
   GET  /tokens          → live pump.fun token feed
   GET  /positions       → open positions
   GET  /logs            → activity log
@@ -17,7 +21,10 @@ Endpoints:
   POST /learning/digest → send Telegram learning/risk digest
 
 Run with:
-  uvicorn api.server:app --reload --port 8000
+  uvicorn api.server:app --host 127.0.0.1 --port 8000
+
+Every POST/DELETE requires `Authorization: Bearer <API_TOKEN>` and JSON
+(see api/security.py). GET /limits shows the hard loss caps.
 """
 
 import asyncio
@@ -34,7 +41,8 @@ from bot.copier  import run_copier
 from bot.sniper  import execute_snipe
 from bot.database import get_analytics, get_all_trades
 from bot.notifications import notify_bot_started, notify_bot_stopped
-from bot.config import is_paper_mode, PAPER_STARTING_SOL, ALPHA_ENABLED
+from bot.config import is_paper_mode, PAPER_STARTING_SOL, ALPHA_ENABLED, MAX_POSITION_SOL
+from api.security import install_security
 from bot.alpha_source import run_alpha_source
 
 
@@ -43,6 +51,15 @@ async def lifespan(app: FastAPI):
     """Start background tasks when the server boots."""
     mode = "PAPER" if is_paper_mode() else "LIVE"
     state.log("INFO", f"Server starting up... trading mode={mode}")
+    restored = state.load()
+    state.log("INFO", f"State loaded — positions={restored['positions']} wallets={restored['wallets']} "
+                      f"inflight={restored['inflight']} stranded={restored['stranded']}")
+    if restored.get("inflight"):
+        from bot.settlement import reconcile_inflight
+        try:
+            state.log("INFO", f"Startup reconcile: {await reconcile_inflight()}")
+        except Exception as e:
+            state.log("WARN", f"Startup reconcile failed: {e}")
     if is_paper_mode():
         from bot.paper_broker import get_broker
         bal = get_broker().get_sol_balance()
@@ -50,25 +67,38 @@ async def lifespan(app: FastAPI):
     else:
         state.log("WARN", "LIVE TRADING ENABLED — real funds at risk")
 
-    asyncio.create_task(run_scanner(snipe_callback=execute_snipe))
-    asyncio.create_task(run_trader())
-    asyncio.create_task(run_copier(snipe_callback=execute_snipe))
+    tasks = [
+        asyncio.create_task(run_scanner(snipe_callback=execute_snipe), name="scanner"),
+        asyncio.create_task(run_trader(), name="trader"),
+        asyncio.create_task(run_copier(snipe_callback=execute_snipe), name="copier"),
+    ]
     if ALPHA_ENABLED:
-        asyncio.create_task(run_alpha_source(snipe_callback=execute_snipe))
+        tasks.append(asyncio.create_task(run_alpha_source(snipe_callback=execute_snipe), name="alpha"))
         state.log("INFO", "Alpha signal source task started")
     else:
         state.log("INFO", "Alpha signal source off (set ALPHA_ENABLED=true to enable)")
 
-    asyncio.create_task(run_learning_loop())
+    tasks.append(asyncio.create_task(run_learning_loop(), name="learning"))
     state.log("INFO", "Learning loop task started")
 
 
-    asyncio.create_task(run_digest_loop())
+    tasks.append(asyncio.create_task(run_digest_loop(), name="digest"))
     state.log("INFO", "Learning digest loop task started")
 
+    from bot.journal import run_path_logger
+    tasks.append(asyncio.create_task(run_path_logger(), name="journal"))
+    app.state.tasks = tasks
+
+    from bot.limits import get_state as _limits_state
+    _lim = _limits_state()
+    state.log("INFO", f"Hard limits — per-buy {_lim['max_position_sol']} SOL, exposure {_lim['max_total_exposure_sol']} SOL, daily loss {_lim['max_daily_loss_sol']} SOL")
+    state.log("INFO", f"API token source: {app.state.api_token_source} (mutating requests require Authorization: Bearer)")
     state.log("INFO", "All bot tasks running ✅")
     await notify_bot_started()
     yield
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
     await notify_bot_stopped()
     state.log("INFO", "Server shutting down.")
 
@@ -137,6 +167,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Host allow-list, JSON-only mutations, bearer token on POST/DELETE.
+# Added after CORS so it is the outermost layer.
+install_security(app)
+
 
 class SnipeRequest(BaseModel):
     address: str
@@ -187,6 +221,11 @@ async def manual_snipe(body: SnipeRequest):
     """Manually trigger a snipe for a specific token address."""
     if not state.is_active():
         raise HTTPException(status_code=400, detail="Bot is paused — resume before sniping")
+    if body.amount_sol is not None and not (0 < body.amount_sol <= MAX_POSITION_SOL):
+        raise HTTPException(
+            status_code=400,
+            detail=f"amount_sol must be in (0, {MAX_POSITION_SOL}] (MAX_POSITION_SOL)",
+        )
     token = {
         "address": body.address,
         "symbol":  body.symbol,
@@ -234,8 +273,8 @@ async def close_position(address: str):
 
 @app.get("/analytics")
 def get_analytics_endpoint():
-    """Trading analytics: win rate, avg profit, best/worst trade, PnL over time."""
-    return get_analytics()
+    """Trading analytics for the current mode (paper or live), sim rows excluded."""
+    return get_analytics(mode="paper" if is_paper_mode() else "live")
 
 
 @app.get("/trades")
@@ -261,6 +300,38 @@ def get_risk():
     """
     from bot.risk_governor import get_state
     return get_state()
+
+
+@app.get("/limits")
+def get_limits():
+    """Hard loss caps and current headroom (per-buy, total exposure, daily loss)."""
+    from bot.limits import get_state
+    return get_state()
+
+
+@app.get("/decisions")
+def list_decisions(limit: int = 100, mint: str | None = None, decision: str | None = None):
+    """Journal: recent candidates (bought or not) with score arithmetic, decision, raw PumpPortal fields."""
+    from bot.database import get_decisions
+    return get_decisions(limit=min(max(1, limit), 2000), mint=mint, decision=decision)
+
+
+@app.get("/decisions/{decision_id}")
+def get_decision_detail(decision_id: str):
+    """One decision row plus its candidate_path checkpoints."""
+    from bot.database import get_decision, get_path
+    row = get_decision(decision_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="decision not found")
+    row["path"] = get_path(decision_id)
+    return row
+
+
+@app.get("/journal/summary")
+def journal_summary(hours: float | None = None):
+    """Unconditional path distribution: what fraction of launches reach 1.5x/2x/2.35x or fall to 0.5x by each checkpoint."""
+    from bot.journal import summarize
+    return summarize(since_hours=hours)
 
 
 @app.get("/learning")

@@ -14,8 +14,13 @@ DB_DIR = Path(__file__).parent.parent / "data"
 DB_PATH = DB_DIR / "maineiac.db"
 
 
+_schema_ready: set[str] = set()
+
+
 def _get_connection() -> sqlite3.Connection:
     """Get a database connection. Creates the DB and tables if needed."""
+    if str(DB_PATH) not in _schema_ready:
+        init_db()  # marks the path ready before opening its own connection
     DB_DIR.mkdir(exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row  # lets us access columns by name
@@ -35,8 +40,9 @@ def _ensure_columns(cursor: sqlite3.Cursor, table: str, columns: dict[str, str])
 def init_db():
     """
     Create all tables if they don't exist yet.
-    Called once when the bot starts up.
+    Called once when the bot starts up (and lazily by _get_connection).
     """
+    _schema_ready.add(str(DB_PATH))
     conn = _get_connection()
     cursor = conn.cursor()
 
@@ -88,6 +94,14 @@ def init_db():
     cols = {row[1] for row in cursor.execute("PRAGMA table_info(positions)").fetchall()}
     if "is_paper" not in cols:
         cursor.execute("ALTER TABLE positions ADD COLUMN is_paper INTEGER DEFAULT 0")
+    _ensure_columns(cursor, "positions", {
+        "decision_id": "TEXT DEFAULT ''",
+        "source": "TEXT DEFAULT ''",
+        "stranded_at": "TEXT",
+        "status": "TEXT DEFAULT 'open'",      # pending | sent | open | closing_sent
+        "sell_tx_sig": "TEXT DEFAULT ''",
+        "extra": "TEXT DEFAULT '{}'",          # full position dict (json) for lossless reload
+    })
 
     # ── Watched wallets for copy trading ────────────────────
     cursor.execute("""
@@ -157,6 +171,7 @@ def init_db():
         "curve_pct": "REAL DEFAULT 0",
         "copy_wallet": "TEXT DEFAULT ''",
         "is_sim": "INTEGER DEFAULT 0",
+        "decision_id": "TEXT DEFAULT ''",
     })
 
     cursor.execute("""
@@ -176,6 +191,67 @@ def init_db():
         )
     """)
 
+    # ── Journal: one row per candidate seen, whether or not it was bought ──
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS decisions (
+            decision_id TEXT PRIMARY KEY,
+            seen_at TEXT NOT NULL,
+            source TEXT DEFAULT '',
+            mint TEXT NOT NULL,
+            symbol TEXT DEFAULT '',
+            name TEXT DEFAULT '',
+            mode TEXT DEFAULT 'paper',
+            filter_score REAL DEFAULT 0,
+            score REAL DEFAULT 0,
+            gate REAL DEFAULT 0,
+            reasons TEXT DEFAULT '[]',
+            decision TEXT NOT NULL,
+            block_reason TEXT DEFAULT '',
+            result TEXT DEFAULT '',
+            position_opened INTEGER DEFAULT 0,
+            -- raw PumpPortal newToken fields, verbatim
+            signature TEXT DEFAULT '',
+            trader_public_key TEXT DEFAULT '',
+            bonding_curve TEXT DEFAULT '',
+            pool TEXT DEFAULT '',
+            uri TEXT DEFAULT '',
+            initial_buy REAL,
+            sol_amount REAL,
+            v_sol REAL,
+            v_tokens REAL,
+            market_cap_sol REAL,
+            -- derived at scoring
+            dev_buy_pct_of_curve REAL,
+            curve_pct_est REAL,
+            alpha_score REAL,
+            track_path INTEGER DEFAULT 0,
+            path_done INTEGER DEFAULT 0
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_decisions_seen ON decisions(seen_at)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_decisions_mint ON decisions(mint)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_decisions_path ON decisions(track_path, path_done)")
+
+    # Forward price path: one row per (candidate, checkpoint), read from the
+    # bonding-curve account. checkpoint_s = 0 is the PumpPortal message itself.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS candidate_path (
+            decision_id TEXT NOT NULL,
+            checkpoint_s INTEGER NOT NULL,
+            observed_at TEXT NOT NULL,
+            status TEXT NOT NULL,          -- ok | complete | missing | error
+            v_sol_lamports INTEGER,
+            v_tokens_raw INTEGER,
+            real_sol_lamports INTEGER,
+            real_tokens_raw INTEGER,
+            price_sol_per_token REAL,
+            mcap_sol REAL,
+            complete INTEGER DEFAULT 0,
+            error TEXT DEFAULT '',
+            PRIMARY KEY (decision_id, checkpoint_s)
+        )
+    """)
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS learned_weights (
             key TEXT PRIMARY KEY,
@@ -190,6 +266,14 @@ def init_db():
     print("[DATABASE] ✅ Database initialized at", DB_PATH)
 
 
+def _include_sim_default() -> bool:
+    try:
+        from bot import config as _cfg
+        return bool(getattr(_cfg, "LEARNING_INCLUDE_SIM", False))
+    except Exception:
+        return False
+
+
 # ── TRADE OPERATIONS ────────────────────────────────────────
 
 def save_trade(
@@ -198,13 +282,15 @@ def save_trade(
     tx_sig: str = "", score: int = 0, reason: str = "",
     pnl_sol: float = 0, pnl_pct: float = 0, is_paper: bool = False,
     is_sim: bool = False,
+    conn: sqlite3.Connection | None = None,
 ) -> int:
     """Save a completed trade (buy or sell) to history. Returns trade id.
 
     On SELL, also records learning outcome + refreshes adaptive weights
     (via bot.learner) without requiring trader.py changes.
     """
-    conn = _get_connection()
+    own = conn is None
+    conn = conn or _get_connection()
     # Ensure is_sim column exists on older DBs opened without re-init
     cols = {row[1] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
     if "is_sim" not in cols:
@@ -219,8 +305,9 @@ def save_trade(
          datetime.utcnow().isoformat(), 1 if is_paper else 0, 1 if is_sim else 0)
     )
     trade_id = cur.lastrowid
-    conn.commit()
-    conn.close()
+    if own:
+        conn.commit()
+        conn.close()
 
     if str(side).upper() == "SELL":
         try:
@@ -250,14 +337,26 @@ def get_all_trades(limit: int = 100) -> list[dict]:
 
 # ── POSITION OPERATIONS ────────────────────────────────────
 
-def save_position(position: dict):
-    """Save or update an open position in the database."""
-    conn = _get_connection()
+# Keys that are runtime-only and must not be persisted in `extra`
+_TRANSIENT_POSITION_KEYS = {"closing", "no_price_ticks", "no_price_since"}
+
+
+def save_position(position: dict, conn: sqlite3.Connection | None = None):
+    """Save or update a position row. Pass `conn` to join a larger transaction."""
+    import json as _json
+    own = conn is None
+    conn = conn or _get_connection()
+    extra = {k: v for k, v in position.items() if k not in _TRANSIENT_POSITION_KEYS}
+    try:
+        extra_json = _json.dumps(extra, default=str)
+    except Exception:
+        extra_json = "{}"
     conn.execute(
         """INSERT OR REPLACE INTO positions
            (token_address, symbol, name, amount_sol, tokens_out,
-            entry_price, current_price, pnl_pct, tx_sig, score, created_at, is_paper)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            entry_price, current_price, pnl_pct, tx_sig, score, created_at, is_paper,
+            decision_id, source, stranded_at, status, sell_tx_sig, extra)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             position["address"],
             position.get("symbol", "???"),
@@ -271,10 +370,17 @@ def save_position(position: dict):
             position.get("score", 0),
             position.get("created_at", datetime.utcnow().isoformat()),
             1 if position.get("paper") or position.get("is_paper") else 0,
+            position.get("decision_id") or "",
+            position.get("source") or "",
+            position.get("stranded_at"),
+            position.get("status") or "open",
+            position.get("sell_tx_sig") or "",
+            extra_json,
         )
     )
-    conn.commit()
-    conn.close()
+    if own:
+        conn.commit()
+        conn.close()
 
 
 def delete_position(token_address: str):
@@ -290,9 +396,17 @@ def load_all_positions() -> list[dict]:
     conn = _get_connection()
     rows = conn.execute("SELECT * FROM positions").fetchall()
     conn.close()
+    import json as _json
     positions = []
     for row in rows:
-        positions.append({
+        keys = row.keys()
+        base: dict = {}
+        if "extra" in keys and row["extra"]:
+            try:
+                base = dict(_json.loads(row["extra"]) or {})
+            except Exception:
+                base = {}
+        base.update({
             "address": row["token_address"],
             "symbol": row["symbol"],
             "name": row["name"],
@@ -304,8 +418,14 @@ def load_all_positions() -> list[dict]:
             "tx_sig": row["tx_sig"],
             "score": row["score"],
             "created_at": row["created_at"],
-            "paper": bool(row["is_paper"]) if "is_paper" in row.keys() else False,
+            "paper": bool(row["is_paper"]) if "is_paper" in keys else False,
+            "decision_id": (row["decision_id"] if "decision_id" in keys else "") or "",
+            "source": (row["source"] if "source" in keys else "") or "",
+            "stranded_at": row["stranded_at"] if "stranded_at" in keys else None,
+            "status": (row["status"] if "status" in keys else "open") or "open",
+            "sell_tx_sig": (row["sell_tx_sig"] if "sell_tx_sig" in keys else "") or "",
         })
+        positions.append(base)
     return positions
 
 
@@ -400,19 +520,31 @@ def load_paper_token_balances() -> list[dict]:
 
 # ── ANALYTICS QUERIES ──────────────────────────────────────
 
-def get_analytics() -> dict:
+def get_analytics(mode: str | None = None, include_sim: bool | None = None) -> dict:
     """
     Calculate trading analytics from the trade history.
     Returns win rate, avg profit, best/worst trade, PnL over time, etc.
+
+    mode: "paper" / "live" to restrict to one ledger. Sim rows excluded unless include_sim.
     """
+    if include_sim is None:
+        include_sim = _include_sim_default()
     conn = _get_connection()
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
+    where = []
+    args: list = []
+    if not include_sim and "is_sim" in cols:
+        where.append("COALESCE(is_sim, 0) = 0")
+    if mode in ("paper", "live"):
+        where.append("is_paper = ?"); args.append(1 if mode == "paper" else 0)
+    extra = (" AND " + " AND ".join(where)) if where else ""
 
     sells = conn.execute(
-        "SELECT * FROM trades WHERE side = 'SELL' ORDER BY id DESC"
+        f"SELECT * FROM trades WHERE side = 'SELL'{extra} ORDER BY id DESC", args
     ).fetchall()
 
     buys = conn.execute(
-        "SELECT * FROM trades WHERE side = 'BUY' ORDER BY id DESC"
+        f"SELECT * FROM trades WHERE side = 'BUY'{extra} ORDER BY id DESC", args
     ).fetchall()
 
     total_trades = len(sells)
@@ -465,6 +597,25 @@ def get_analytics() -> dict:
     }
 
 
+def get_realized_pnl_for_day(day_prefix: str, is_paper: bool) -> float:
+    """
+    Sum of pnl_sol over SELL rows created on a given UTC day (ISO prefix
+    'YYYY-MM-DD'), for one trading mode, excluding simulation rows.
+    Used by bot.limits for the daily loss cap; the trades table is the
+    persisted day key, so the cap survives restarts.
+    """
+    conn = _get_connection()
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
+    sim_clause = "AND COALESCE(is_sim, 0) = 0" if "is_sim" in cols else ""
+    row = conn.execute(
+        f"""SELECT COALESCE(SUM(pnl_sol), 0) AS pnl FROM trades
+            WHERE side = 'SELL' AND is_paper = ? AND created_at LIKE ? {sim_clause}""",
+        (1 if is_paper else 0, f"{day_prefix}%"),
+    ).fetchone()
+    conn.close()
+    return float(row["pnl"] if row and row["pnl"] is not None else 0.0)
+
+
 # ── LEARNING / FEATURE STORE ───────────────────────────────
 
 def save_trade_features(
@@ -488,6 +639,8 @@ def save_trade_features(
     curve_pct: float = 0,
     copy_wallet: str = "",
     is_sim: bool = False,
+    decision_id: str = "",
+    conn: sqlite3.Connection | None = None,
 ) -> int:
     """Persist structured entry features for a newly opened trade. Returns feature id."""
     opened = opened_at or datetime.utcnow().isoformat()
@@ -502,16 +655,20 @@ def save_trade_features(
         except Exception:
             hour_utc = hour_utc if hour_utc is not None else None
             day_of_week = day_of_week if day_of_week is not None else None
-    conn = _get_connection()
+    own = conn is None
+    conn = conn or _get_connection()
     cols = {row[1] for row in conn.execute("PRAGMA table_info(trade_features)").fetchall()}
     if "is_sim" not in cols:
         conn.execute("ALTER TABLE trade_features ADD COLUMN is_sim INTEGER DEFAULT 0")
+    if "decision_id" not in cols:
+        conn.execute("ALTER TABLE trade_features ADD COLUMN decision_id TEXT DEFAULT ''")
     cur = conn.execute(
         """INSERT INTO trade_features
            (token_address, symbol, source, filter_score, alpha_score, market_cap,
             holders, buy_tax, sell_tax, lp_locked, buy_size_sol, mode, opened_at,
-            closed, trade_buy_id, hour_utc, day_of_week, liquidity, curve_pct, copy_wallet, is_sim)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)""",
+            closed, trade_buy_id, hour_utc, day_of_week, liquidity, curve_pct, copy_wallet, is_sim,
+            decision_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             token_address,
             symbol,
@@ -533,11 +690,13 @@ def save_trade_features(
             float(curve_pct or 0),
             (copy_wallet or "").strip(),
             1 if is_sim else 0,
+            (decision_id or "").strip(),
         ),
     )
     feature_id = cur.lastrowid
-    conn.commit()
-    conn.close()
+    if own:
+        conn.commit()
+        conn.close()
     return int(feature_id)
 
 
@@ -596,11 +755,27 @@ def save_trade_outcome(
     return int(outcome_id)
 
 
-def get_joined_closed_trades(limit: int = 500) -> list[dict]:
-    """Closed trades with entry features + outcomes, newest first."""
+def get_joined_closed_trades(limit: int = 500, mode: str | None = None, include_sim: bool | None = None) -> list[dict]:
+    """
+    Closed trades with entry features + outcomes, newest first.
+
+    mode: "paper" / "live" to restrict to one ledger (None = both).
+    include_sim: sim_replay rows are excluded unless True (None = follow
+    config.LEARNING_INCLUDE_SIM, default false), so synthetic outcomes never
+    steer the learner, governor, or digest unless deliberately enabled.
+    """
+    if include_sim is None:
+        include_sim = _include_sim_default()
     conn = _get_connection()
+    where = []
+    args: list = []
+    if not include_sim:
+        where.append("COALESCE(f.is_sim, 0) = 0")
+    if mode:
+        where.append("f.mode = ?"); args.append(mode)
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
     rows = conn.execute(
-        """SELECT f.id AS feature_id, f.token_address, f.symbol, f.source,
+        f"""SELECT f.id AS feature_id, f.token_address, f.symbol, f.source,
                   f.filter_score, f.alpha_score, f.market_cap, f.holders,
                   f.buy_tax, f.sell_tax, f.lp_locked, f.buy_size_sol, f.mode,
                   f.opened_at, f.hour_utc, f.day_of_week, f.liquidity, f.curve_pct,
@@ -609,12 +784,149 @@ def get_joined_closed_trades(limit: int = 500) -> list[dict]:
                   o.is_win, o.closed_at
            FROM trade_outcomes o
            JOIN trade_features f ON f.id = o.feature_id
+           {where_sql}
            ORDER BY o.id DESC
            LIMIT ?""",
-        (limit,),
+        (*args, limit),
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+# ── JOURNAL: decisions + forward price path ────────────────
+
+def insert_decision(row: dict) -> None:
+    """Insert one candidate decision row (see bot.journal.record_candidate)."""
+    cols = list(row.keys())
+    conn = _get_connection()
+    conn.execute(
+        f"INSERT OR REPLACE INTO decisions ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+        [row[c] for c in cols],
+    )
+    conn.commit()
+    conn.close()
+
+
+def update_decision_result(decision_id: str, result: str, position_opened: bool | None = None) -> None:
+    conn = _get_connection()
+    if position_opened is None:
+        conn.execute("UPDATE decisions SET result = ? WHERE decision_id = ?", (result, decision_id))
+    else:
+        conn.execute(
+            "UPDATE decisions SET result = ?, position_opened = ?, track_path = 1 WHERE decision_id = ?",
+            (result, 1 if position_opened else 0, decision_id),
+        )
+    conn.commit()
+    conn.close()
+
+
+def get_decision(decision_id: str) -> dict | None:
+    conn = _get_connection()
+    row = conn.execute("SELECT * FROM decisions WHERE decision_id = ?", (decision_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def get_decisions(limit: int = 100, mint: str | None = None, decision: str | None = None) -> list[dict]:
+    conn = _get_connection()
+    where, args = [], []
+    if mint:
+        where.append("mint = ?"); args.append(mint)
+    if decision:
+        where.append("decision = ?"); args.append(decision)
+    sql = "SELECT * FROM decisions"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY seen_at DESC LIMIT ?"
+    args.append(int(limit))
+    rows = conn.execute(sql, args).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def insert_path_point(row: dict) -> None:
+    cols = list(row.keys())
+    conn = _get_connection()
+    conn.execute(
+        f"INSERT OR REPLACE INTO candidate_path ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+        [row[c] for c in cols],
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_path(decision_id: str) -> list[dict]:
+    conn = _get_connection()
+    rows = conn.execute(
+        "SELECT * FROM candidate_path WHERE decision_id = ? ORDER BY checkpoint_s", (decision_id,)
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_open_path_candidates(limit: int = 500) -> list[dict]:
+    """Candidates still being tracked, with the checkpoints already recorded."""
+    conn = _get_connection()
+    rows = conn.execute(
+        """SELECT decision_id, mint, bonding_curve, seen_at FROM decisions
+           WHERE track_path = 1 AND path_done = 0 AND bonding_curve != ''
+           ORDER BY seen_at ASC LIMIT ?""",
+        (int(limit),),
+    ).fetchall()
+    out = [dict(r) for r in rows]
+    if out:
+        ids = [r["decision_id"] for r in out]
+        placeholders = ",".join("?" * len(ids))
+        done = conn.execute(
+            f"SELECT decision_id, checkpoint_s FROM candidate_path WHERE decision_id IN ({placeholders})",
+            ids,
+        ).fetchall()
+        by_id: dict[str, set[int]] = {}
+        for d in done:
+            by_id.setdefault(d["decision_id"], set()).add(int(d["checkpoint_s"]))
+        for r in out:
+            r["done_checkpoints"] = sorted(by_id.get(r["decision_id"], set()))
+    conn.close()
+    return out
+
+
+def mark_path_done(decision_ids: list[str]) -> None:
+    if not decision_ids:
+        return
+    conn = _get_connection()
+    placeholders = ",".join("?" * len(decision_ids))
+    conn.execute(f"UPDATE decisions SET path_done = 1 WHERE decision_id IN ({placeholders})", decision_ids)
+    conn.commit()
+    conn.close()
+
+
+def get_path_matrix(since: str | None = None, limit: int = 20000) -> list[dict]:
+    """Rows of (decision_id, checkpoint_s, status, price, complete) for analysis."""
+    conn = _get_connection()
+    sql = """SELECT p.decision_id, p.checkpoint_s, p.status, p.price_sol_per_token, p.complete,
+                    d.decision, d.source, d.seen_at
+             FROM candidate_path p JOIN decisions d ON d.decision_id = p.decision_id"""
+    args: list = []
+    if since:
+        sql += " WHERE d.seen_at >= ?"; args.append(since)
+    sql += " ORDER BY d.seen_at DESC, p.checkpoint_s LIMIT ?"
+    args.append(int(limit))
+    rows = conn.execute(sql, args).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def count_decisions_by(column: str = "decision", since: str | None = None) -> dict[str, int]:
+    assert column in {"decision", "source", "block_reason", "result"}
+    conn = _get_connection()
+    sql = f"SELECT {column} AS k, COUNT(*) AS n FROM decisions"
+    args: list = []
+    if since:
+        sql += " WHERE seen_at >= ?"; args.append(since)
+    sql += f" GROUP BY {column}"
+    rows = conn.execute(sql, args).fetchall()
+    conn.close()
+    return {str(r["k"] or ""): int(r["n"]) for r in rows}
 
 
 def upsert_learned_weight(key: str, value: float, meta: str = ""):
