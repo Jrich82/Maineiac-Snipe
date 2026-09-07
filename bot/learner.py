@@ -296,7 +296,12 @@ def _update_from_history_inner() -> dict[str, Any]:
         }
 
     # Fetch more than window so day filter can shrink
-    raw = db.get_joined_closed_trades(limit=max(LEARNING_WINDOW * 3, 200))
+    from bot import config as _cfg
+    raw = db.get_joined_closed_trades(
+        limit=max(LEARNING_WINDOW * 3, 200),
+        mode="paper" if _cfg.is_paper_mode() else "live",
+        include_sim=bool(getattr(_cfg, "LEARNING_INCLUDE_SIM", False)),
+    )
     rows = _filter_window(raw)
     sample = len(rows)
     cold = sample < LEARNING_MIN_TRADES
@@ -762,7 +767,7 @@ def on_trade_closed() -> None:
         pass
 
 
-def record_entry_from_position(position: dict) -> int | None:
+def record_entry_from_position(position: dict, conn=None) -> int | None:
     """Save trade_features from an opened position dict. Returns feature id."""
     if not LEARNING_ENABLED:
         return None
@@ -822,6 +827,7 @@ def record_entry_from_position(position: dict) -> int | None:
             copy_wallet=copy_wallet,
             is_sim=bool(position.get("is_sim") or position.get("sim")),
             decision_id=str(position.get("decision_id") or ""),
+            conn=conn,
         )
     except Exception:
         return None

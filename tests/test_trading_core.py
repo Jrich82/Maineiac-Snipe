@@ -21,7 +21,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -95,20 +94,6 @@ class _FakeVersionedTransaction:
         return b"fake-signed-tx"
 
 
-class _FakeRpcClient:
-    def __init__(self, *args, **kwargs):
-        pass
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def send_raw_transaction(self, _tx_bytes, opts=None):
-        return SimpleNamespace(value="FAKE_SIGNATURE_1111111111111111111111111111")
-
-
 class TradingCoreBase(unittest.TestCase):
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -152,7 +137,9 @@ class TestLiveEntryPriceUnits(TradingCoreBase):
              mock.patch.object(sniper, "_load_keypair", return_value=Keypair()), \
              mock.patch.object(sniper.httpx, "AsyncClient", _FakeJupiterClient), \
              mock.patch("solders.transaction.VersionedTransaction", _FakeVersionedTransaction), \
-             mock.patch("solana.rpc.async_api.AsyncClient", _FakeRpcClient), \
+             mock.patch("bot.settlement.send_signed_tx", mock.AsyncMock(return_value="FAKE_SIGNATURE")), \
+             mock.patch("bot.settlement.confirm_signature", mock.AsyncMock(return_value="confirmed")), \
+             mock.patch("bot.settlement.get_transaction_fill", mock.AsyncMock(return_value=None)), \
              mock.patch.object(sniper, "notify_snipe", mock.AsyncMock()):
             position = asyncio.run(sniper.execute_snipe(token, amount_sol=BUY_SOL))
 

@@ -504,6 +504,10 @@ def main(argv: list[str] | None = None) -> int:
             f"cold_start={ls.get('cold_start')} "
             f"source_adjustments={ls.get('source_adjustments')}"
         )
+        from bot import config as _cfg
+        if not getattr(_cfg, "LEARNING_INCLUDE_SIM", False):
+            print("[sim_replay] note: sim rows are EXCLUDED from the learner, risk governor, digest and "
+                  "analytics by default (LEARNING_INCLUDE_SIM=false). They remain useful as test fixtures.")
     return 0
 
 

@@ -51,6 +51,15 @@ async def lifespan(app: FastAPI):
     """Start background tasks when the server boots."""
     mode = "PAPER" if is_paper_mode() else "LIVE"
     state.log("INFO", f"Server starting up... trading mode={mode}")
+    restored = state.load()
+    state.log("INFO", f"State loaded — positions={restored['positions']} wallets={restored['wallets']} "
+                      f"inflight={restored['inflight']} stranded={restored['stranded']}")
+    if restored.get("inflight"):
+        from bot.settlement import reconcile_inflight
+        try:
+            state.log("INFO", f"Startup reconcile: {await reconcile_inflight()}")
+        except Exception as e:
+            state.log("WARN", f"Startup reconcile failed: {e}")
     if is_paper_mode():
         from bot.paper_broker import get_broker
         bal = get_broker().get_sol_balance()
@@ -58,24 +67,27 @@ async def lifespan(app: FastAPI):
     else:
         state.log("WARN", "LIVE TRADING ENABLED — real funds at risk")
 
-    asyncio.create_task(run_scanner(snipe_callback=execute_snipe))
-    asyncio.create_task(run_trader())
-    asyncio.create_task(run_copier(snipe_callback=execute_snipe))
+    tasks = [
+        asyncio.create_task(run_scanner(snipe_callback=execute_snipe), name="scanner"),
+        asyncio.create_task(run_trader(), name="trader"),
+        asyncio.create_task(run_copier(snipe_callback=execute_snipe), name="copier"),
+    ]
     if ALPHA_ENABLED:
-        asyncio.create_task(run_alpha_source(snipe_callback=execute_snipe))
+        tasks.append(asyncio.create_task(run_alpha_source(snipe_callback=execute_snipe), name="alpha"))
         state.log("INFO", "Alpha signal source task started")
     else:
         state.log("INFO", "Alpha signal source off (set ALPHA_ENABLED=true to enable)")
 
-    asyncio.create_task(run_learning_loop())
+    tasks.append(asyncio.create_task(run_learning_loop(), name="learning"))
     state.log("INFO", "Learning loop task started")
 
 
-    asyncio.create_task(run_digest_loop())
+    tasks.append(asyncio.create_task(run_digest_loop(), name="digest"))
     state.log("INFO", "Learning digest loop task started")
 
     from bot.journal import run_path_logger
-    asyncio.create_task(run_path_logger())
+    tasks.append(asyncio.create_task(run_path_logger(), name="journal"))
+    app.state.tasks = tasks
 
     from bot.limits import get_state as _limits_state
     _lim = _limits_state()
@@ -84,6 +96,9 @@ async def lifespan(app: FastAPI):
     state.log("INFO", "All bot tasks running ✅")
     await notify_bot_started()
     yield
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
     await notify_bot_stopped()
     state.log("INFO", "Server shutting down.")
 
@@ -258,8 +273,8 @@ async def close_position(address: str):
 
 @app.get("/analytics")
 def get_analytics_endpoint():
-    """Trading analytics: win rate, avg profit, best/worst trade, PnL over time."""
-    return get_analytics()
+    """Trading analytics for the current mode (paper or live), sim rows excluded."""
+    return get_analytics(mode="paper" if is_paper_mode() else "live")
 
 
 @app.get("/trades")

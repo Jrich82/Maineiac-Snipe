@@ -7,6 +7,7 @@ A fast, automated Solana memecoin sniper bot with real-time scanner, safety scor
 | Feature | Description |
 |---|---|
 | 📄 **Paper Trading** | Simulated buys/sells with Jupiter quotes — default ON, no PRIVATE_KEY needed |
+| **Confirmed Execution** | Live buys/sells are confirmed on-chain and filled from the transaction, with a reconciler for anything left in flight |
 | 🔍 **Pump.fun Scanner** | Real-time new token detection via WebSocket |
 | 📊 **Smart Scoring** | 0-100 safety score with holder concentration, deployer history, token age |
 | ⚡ **Auto Sniper** | Buys via Jupiter swap when score threshold is met |
@@ -244,6 +245,19 @@ python -m bot.journal --export paths.csv   # for your own analysis
 ```
 
 `GET /journal/summary` shows, per checkpoint, the fraction of launches that reached 1.5x, 2x, 2.35x or fell to 0.824x, 0.5x, 0.2x of the launch price, plus how many curves completed (graduated) or disappeared. 2.35x and 0.824x are what the default TP/SL actually require after the 15% slippage haircut on both legs.
+
+## Live execution: pending → sent → open
+
+Live buys and sells no longer trust the quote. The position row is written as `pending` **before** the transaction is broadcast, updated to `sent` with the signature, and only becomes `open` after `getSignatureStatuses` reports confirmation; the real token amount and SOL spent are then read from the transaction's pre/post balances (`fill_source: chain`), falling back to the quote if the transaction cannot be fetched. Sells follow the same path (`closing_sent`), and realized PnL comes from the SOL the wallet actually received. Anything left mid-flight by a timeout, crash, or restart is finished by a reconciler that runs on every trader tick and at startup.
+
+Other execution guarantees added at the same time:
+
+- Exactly one seller can claim a position. The trader's stop-loss and the dashboard's Close button can no longer both sell it.
+- A position is sold only in the mode it was opened in. If you switch `PAPER_MODE` with positions open, the bot pauses auto-trading at startup and says so.
+- The dedup set survives restarts and is claimed before the first network call, so two sources cannot both buy the same mint.
+- Paper mode refuses to buy or sell when Jupiter has no route instead of inventing a fill.
+- Sim-replay rows are excluded from the learner, risk governor, digest, and analytics unless `LEARNING_INCLUDE_SIM=true`.
+- Every trading-core file now has offline tests, and they run in GitHub Actions on every push.
 
 ## Hard loss limits and API token
 

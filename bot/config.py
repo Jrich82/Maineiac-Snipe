@@ -151,6 +151,16 @@ PATH_LOG_MAX_OPEN = int(os.getenv("PATH_LOG_MAX_OPEN", "2000"))
 # STRANDED (logged CRITICAL + Telegram). The position is kept, not sold.
 NO_PRICE_STRANDED_MINUTES = int(os.getenv("NO_PRICE_STRANDED_MINUTES", "30"))
 
+# Live execution settlement (bot/settlement.py)
+CONFIRM_TIMEOUT_SECONDS = float(os.getenv("CONFIRM_TIMEOUT_SECONDS", "30"))   # bounded wait per tx
+CONFIRM_POLL_SECONDS = float(os.getenv("CONFIRM_POLL_SECONDS", "1.0"))
+RECONCILE_GIVE_UP_MINUTES = float(os.getenv("RECONCILE_GIVE_UP_MINUTES", "10"))  # unknown sig this old = dropped
+
+# sim_replay rows are excluded from the learner, risk governor, digest, and
+# analytics unless this is true. Keep false unless you deliberately want
+# synthetic outcomes to steer live thresholds.
+LEARNING_INCLUDE_SIM = os.getenv("LEARNING_INCLUDE_SIM", "false").lower() == "true"
+
 # Periodic Telegram learning digest (reuses TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)
 LEARNING_DIGEST_ENABLED = os.getenv("LEARNING_DIGEST_ENABLED", "true").lower() == "true"
 LEARNING_DIGEST_HOURS = float(os.getenv("LEARNING_DIGEST_HOURS", "24"))  # stats window + default cadence

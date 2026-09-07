@@ -1,32 +1,45 @@
-﻿"""
+"""
 trader.py — Take Profit / Stop Loss Watcher
 
-Runs in the background, checking every open position every 10 seconds.
-When a position hits your TP or SL target, it automatically sells.
+Runs in the background, checking every OPEN position every 10 seconds.
+When a position hits your TP or SL target, it sells.
 
 Paper mode routes sells through PaperBroker (no signing).
-Live sells only remove the position after a successful transaction.
+Live sells: claim the position (mark_closing), quote, sign, persist
+`closing_sent`, broadcast, wait (bounded) for confirmation, read the actual
+SOL received from the transaction, then record and remove. A sell that fails
+or times out leaves the position, and the reconciler resolves it.
+
+Test seams: HTTP_TRANSPORT, check_position(price_fn=...), and bot.settlement.
 """
 
 import asyncio
 import httpx
 import base64
+from datetime import datetime, timezone
 
 from bot.config import (
-    RPC_URL, TAKE_PROFIT_PERCENT, STOP_LOSS_PERCENT, SOL_MINT,
+    TAKE_PROFIT_PERCENT, STOP_LOSS_PERCENT, SOL_MINT,
     JUPITER_QUOTE_URL, JUPITER_SWAP_URL, SLIPPAGE_PERCENT,
+    NO_PRICE_STRANDED_MINUTES,
     is_paper_mode, is_live_trading,
 )
 from bot import state
+from bot import settlement
 from bot.notifications import notify_sell
 from bot.database import save_trade
 from bot import journal
-from bot.config import NO_PRICE_STRANDED_MINUTES
-from datetime import datetime, timezone
 
 CHECK_INTERVAL = 10
 # Entry vs first-observed-price ratio beyond which the trader refuses to act
 FIRST_TICK_MAX_RATIO = 1000.0
+
+# Test seam: httpx.MockTransport serving recorded Jupiter JSON
+HTTP_TRANSPORT: httpx.AsyncBaseTransport | None = None
+
+
+def _sellable(pos: dict) -> bool:
+    return pos.get("status", "open") == "open" and not pos.get("closing")
 
 
 async def run_trader():
@@ -35,14 +48,23 @@ async def run_trader():
 
     while True:
         try:
-            positions = state.get_positions()
+            # Finish anything left mid-flight (live buys/sells awaiting confirmation)
+            try:
+                rs = await settlement.reconcile_inflight()
+                if rs.get("checked"):
+                    state.log("INFO", f"Reconciled in-flight positions: {rs}")
+            except Exception as e:
+                state.log("WARN", f"Reconcile error: {e}")
 
+            positions = [p for p in state.get_positions() if _sellable(p)]
             if not positions:
                 await asyncio.sleep(CHECK_INTERVAL)
                 continue
 
-            tasks = [check_position(pos) for pos in positions]
-            await asyncio.gather(*tasks, return_exceptions=True)
+            results = await asyncio.gather(*(check_position(pos) for pos in positions), return_exceptions=True)
+            for pos, res in zip(positions, results):
+                if isinstance(res, Exception):
+                    state.log("ERROR", f"{pos.get('symbol')} ({pos['address'][:8]}) check_position raised: {res!r}")
 
         except Exception as e:
             state.log("WARN", f"Trader loop error: {e}")
@@ -50,16 +72,17 @@ async def run_trader():
         await asyncio.sleep(CHECK_INTERVAL)
 
 
-async def check_position(position: dict):
+async def check_position(position: dict, price_fn=None):
     """Check a single position's current price and decide to hold or sell."""
     address = position["address"]
     symbol  = position.get("symbol", "???")
     entry   = position.get("entry_price", 0)
 
-    if entry <= 0:
+    if entry <= 0 or not _sellable(position):
         return
 
-    current_price = await get_token_price(address)
+    price_fn = price_fn or get_token_price
+    current_price = await price_fn(address)
     if current_price is None:
         _note_no_price(position)
         return
@@ -69,10 +92,10 @@ async def check_position(position: dict):
 
     # First-tick sanity guard. A position that has never been priced and
     # whose first observed price differs from entry by >1000x is not a real
-    # 10-second market move; it is a units mismatch or a fabricated fill
-    # (e.g. the paper fallback price). Refuse to act rather than sell into
-    # slippage and record a fictional PnL. Once a sane price has been seen,
-    # normal TP/SL applies, including genuine -90% rugs.
+    # 10-second market move; it is a units mismatch or a fabricated fill.
+    # Refuse to act rather than sell into slippage and record a fictional
+    # PnL. Once a sane price has been seen, normal TP/SL applies, including
+    # genuine -90% rugs.
     if not position.get("current_price"):
         ratio = current_price / entry
         if ratio > FIRST_TICK_MAX_RATIO or ratio < 1 / FIRST_TICK_MAX_RATIO:
@@ -127,18 +150,12 @@ def _note_no_price(position: dict) -> None:
     if (now - since).total_seconds() >= NO_PRICE_STRANDED_MINUTES * 60:
         symbol = position.get("symbol", "???")
         state.update_position(position["address"], {"stranded_at": now.isoformat()})
-        try:
-            from bot.database import save_position
-            save_position(position)
-        except Exception:
-            pass
         state.log("CRITICAL", f"{symbol} — no price for {NO_PRICE_STRANDED_MINUTES}+ min "
                               f"({position['no_price_ticks']} ticks); marking STRANDED, position kept")
         journal.emit("stranded", decision_id=position.get("decision_id"), mint=position["address"],
                      symbol=symbol, amount_sol=position.get("amount_sol"), no_price_ticks=position["no_price_ticks"],
                      no_price_since=since_iso)
         try:
-            import asyncio
             from bot.notifications import send_telegram
             asyncio.get_event_loop().create_task(send_telegram(
                 f"⚠️ <b>STRANDED: {symbol}</b>\nNo price for {NO_PRICE_STRANDED_MINUTES}+ minutes. "
@@ -148,9 +165,9 @@ def _note_no_price(position: dict) -> None:
 
 
 async def get_token_price(token_address: str) -> float | None:
-    """Get current token price in SOL using Jupiter's quote API."""
+    """Get current token price in SOL per raw token unit using Jupiter's quote API."""
     try:
-        async with httpx.AsyncClient(timeout=5) as client:
+        async with httpx.AsyncClient(timeout=5, transport=HTTP_TRANSPORT) as client:
             resp = await client.get(JUPITER_QUOTE_URL, params={
                 "inputMint":   token_address,
                 "outputMint":  SOL_MINT,
@@ -169,67 +186,90 @@ async def get_token_price(token_address: str) -> float | None:
         return None
 
 
+def _record_sell(position: dict, *, reason: str, pct: float, tx_sig: str, pnl_pct: float, pnl_sol: float,
+                 tokens_amount, price, is_paper: bool, **journal_fields) -> None:
+    """Common tail: trade row, remove position, session stats, journal, Telegram."""
+    address = position["address"]
+    symbol = position.get("symbol", "???")
+    won = pnl_sol > 0
+    save_trade(
+        token_address=address,
+        symbol=symbol,
+        name=position.get("name", ""),
+        side="SELL",
+        amount_sol=position.get("amount_sol", 0),
+        tokens_amount=tokens_amount,
+        price=price,
+        tx_sig=tx_sig,
+        score=position.get("score", 0),
+        reason=reason,
+        pnl_sol=pnl_sol,
+        pnl_pct=pnl_pct,
+        is_paper=is_paper,
+    )
+    state.remove_position(address)
+    state.record_trade(won=won, pnl_sol=pnl_sol)
+    journal.emit("sell", decision_id=position.get("decision_id"), mint=address, symbol=symbol,
+                 mode="paper" if is_paper else "live", reason=reason, pct=pct, pnl_pct=pnl_pct,
+                 pnl_sol=pnl_sol, tx_sig=tx_sig, **journal_fields)
+    state.log("SELL", f"[{'PAPER' if is_paper else 'LIVE'}] {symbol} {reason} — {pnl_pct:+.1f}% | {pnl_sol:+.3f} SOL"
+                      + ("" if is_paper else f" | tx: {tx_sig[:16]}..."))
+    position["pnl_pct"] = pnl_pct
+
+
 async def sell_position(position: dict, reason: str = "MANUAL", pct: float = 100):
     """
     Sell a position. pct=100 sells everything, pct=50 sells half.
 
-    Paper: PaperBroker simulation (always closes on success).
-    Live: Jupiter swap; position is ONLY removed after a successful send.
+    Exactly one seller wins the claim (state.mark_closing); the trader loop
+    and POST /positions/{addr}/close can no longer both sell the same position.
+    A position is sold only in the mode it was opened in.
     """
     symbol  = position.get("symbol", "???")
     address = position["address"]
-    pnl     = position.get("pnl_pct", 0)
-    amount_sol = position.get("amount_sol", 0)
+
+    paper_now = is_paper_mode()
+    if bool(position.get("paper", paper_now)) != paper_now:
+        state.log("WARN", f"{symbol} — opened in {'PAPER' if position.get('paper') else 'LIVE'} mode but bot is in "
+                          f"{'PAPER' if paper_now else 'LIVE'} mode; refusing to sell (keeping position)")
+        return
+
+    claimed = state.mark_closing(address)
+    if claimed is None:
+        state.log("INFO", f"{symbol} — sell already in progress or position not open; skipping duplicate sell")
+        return
+    position = claimed
 
     # ── Paper path ─────────────────────────────────────────
-    if is_paper_mode():
+    if paper_now:
         from bot.paper_broker import get_broker
-        result = await get_broker().sell(position, pct=pct)
-        if not result:
-            state.log("WARN", f"[PAPER] {symbol} — sell failed, keeping position")
-            return
-
-        pnl = result["pnl_pct"]
-        pnl_sol = result["pnl_sol"]
-        won = result["won"]
-        tx_sig = result.get("tx_sig", "paper_simulated")
-
-        save_trade(
-            token_address=address,
-            symbol=symbol,
-            name=position.get("name", ""),
-            side="SELL",
-            amount_sol=amount_sol,
-            tokens_amount=result.get("tokens_sold", position.get("tokens_out", 0)),
-            price=result.get("exit_price", position.get("current_price", 0)),
-            tx_sig=tx_sig,
-            score=position.get("score", 0),
-            reason=reason,
-            pnl_sol=pnl_sol,
-            pnl_pct=pnl,
-            is_paper=True,
-        )
-        state.remove_position(address)
-        state.record_trade(won=won, pnl_sol=pnl_sol)
-        journal.emit("sell", decision_id=position.get("decision_id"), mint=address, symbol=symbol, mode="paper",
-                     reason=reason, pct=pct, pnl_pct=pnl, pnl_sol=pnl_sol, sol_out=result.get("sol_out"),
-                     exit_price=result.get("exit_price"), quote_fallback=result.get("quote_fallback"))
-        state.log("SELL", f"[PAPER] {symbol} {reason} — {pnl:+.1f}% | {pnl_sol:+.3f} SOL")
-        await notify_sell(position, reason)
+        try:
+            result = await get_broker().sell(position, pct=pct)
+            if not result:
+                state.log("WARN", f"[PAPER] {symbol} — sell failed, keeping position")
+                return
+            _record_sell(position, reason=reason, pct=pct, tx_sig=result.get("tx_sig", "paper_simulated"),
+                         pnl_pct=result["pnl_pct"], pnl_sol=result["pnl_sol"],
+                         tokens_amount=result.get("tokens_sold", position.get("tokens_out", 0)),
+                         price=result.get("exit_price", position.get("current_price", 0)), is_paper=True,
+                         sol_out=result.get("sol_out"), exit_price=result.get("exit_price"))
+            await notify_sell(position, reason)
+        except Exception as e:
+            state.log("ERROR", f"[PAPER] {symbol} — sell error: {e} (keeping position)")
+            journal.emit("sell_failed", decision_id=position.get("decision_id"), mint=address, symbol=symbol,
+                         reason=reason, err=str(e))
+        finally:
+            state.clear_closing(address)
         return
 
     # ── Live path ──────────────────────────────────────────
     if not is_live_trading():
+        state.clear_closing(address)
         state.log("WARN", "Live sell blocked — dual confirmation not set; keeping position")
         return
 
     try:
         from solders.transaction import VersionedTransaction
-        from solana.rpc.async_api import AsyncClient
-        try:
-            from solana.rpc.types import TxOpts  # solana-py < 0.40
-        except ImportError:  # solana-py >= 0.40 moved it
-            from solana.rpc.models import TxOpts
         from bot.sniper import _load_keypair
 
         keypair = _load_keypair()
@@ -238,11 +278,12 @@ async def sell_position(position: dict, reason: str = "MANUAL", pct: float = 100
         tokens_to_sell = int(position.get("tokens_out", 0) * (pct / 100))
         if tokens_to_sell <= 0:
             state.log("WARN", f"{symbol} — no tokens to sell")
+            state.clear_closing(address)
             return
 
         slippage_bps = int(SLIPPAGE_PERCENT * 100)
 
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, transport=HTTP_TRANSPORT) as client:
             quote_resp = await client.get(JUPITER_QUOTE_URL, params={
                 "inputMint":   address,
                 "outputMint":  SOL_MINT,
@@ -251,9 +292,9 @@ async def sell_position(position: dict, reason: str = "MANUAL", pct: float = 100
             })
             quote_resp.raise_for_status()
             quote = quote_resp.json()
-
             if "error" in quote:
                 state.log("WARN", f"{symbol} — sell quote failed: {quote['error']} (keeping position)")
+                state.clear_closing(address)
                 return
 
             swap_resp = await client.post(JUPITER_SWAP_URL, json={
@@ -264,51 +305,83 @@ async def sell_position(position: dict, reason: str = "MANUAL", pct: float = 100
             })
             swap_resp.raise_for_status()
             swap_data = swap_resp.json()
-
             if "swapTransaction" not in swap_data:
                 state.log("WARN", f"{symbol} — could not build sell transaction (keeping position)")
+                state.clear_closing(address)
                 return
 
-            tx_bytes = base64.b64decode(swap_data["swapTransaction"])
-            tx = VersionedTransaction.from_bytes(tx_bytes)
-            tx.sign([keypair])
+        tx = VersionedTransaction.from_bytes(base64.b64decode(swap_data["swapTransaction"]))
+        tx.sign([keypair])
+        signed = bytes(tx)
 
-            async with AsyncClient(RPC_URL) as rpc:
-                result = await rpc.send_raw_transaction(
-                    bytes(tx),
-                    opts=TxOpts(skip_preflight=True, max_retries=3)
-                )
-                tx_sig = str(result.value)
+        now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+        try:
+            tx_sig = await settlement.send_signed_tx(signed)
+        except Exception as e:
+            state.log("WARN", f"{symbol} — sell send failed: {e} (keeping position)")
+            journal.emit("sell_failed", decision_id=position.get("decision_id"), mint=address, symbol=symbol,
+                         reason=reason, err=f"send:{e}")
+            state.clear_closing(address)
+            return
+        state.update_position(address, {"status": "closing_sent", "sell_tx_sig": tx_sig, "sell_reason": reason,
+                                        "sell_pct": pct, "closing_sent_at": now, "wallet_pubkey": wallet_address,
+                                        "sell_quote_out": quote.get("outAmount"),
+                                        "sell_price_impact_pct": quote.get("priceImpactPct")})
+        journal.emit("sell_sent", decision_id=position.get("decision_id"), mint=address, tx_sig=tx_sig,
+                     reason=reason, tokens_to_sell=tokens_to_sell, quote_out=quote.get("outAmount"))
 
-        pnl_sol = amount_sol * (pnl / 100)
-        won = pnl > 0
+        outcome = await settlement.confirm_signature(tx_sig)
+        if outcome == "failed":
+            state.update_position(address, {"status": "open", "sell_tx_sig": ""})
+            state.clear_closing(address)
+            state.log("WARN", f"{symbol} — sell tx failed on-chain ({tx_sig[:16]}...); position kept")
+            journal.emit("sell_failed", decision_id=position.get("decision_id"), mint=address, symbol=symbol,
+                         reason=reason, err="onchain", tx_sig=tx_sig)
+            return
+        if outcome == "timeout":
+            state.log("WARN", f"{symbol} — sell not confirmed within timeout; left as CLOSING_SENT for reconciliation")
+            return  # closing flag stays set; reconciler resolves
 
-        save_trade(
-            token_address=address,
-            symbol=symbol,
-            name=position.get("name", ""),
-            side="SELL",
-            amount_sol=amount_sol,
-            tokens_amount=position.get("tokens_out", 0),
-            price=position.get("current_price", 0),
-            tx_sig=tx_sig,
-            score=position.get("score", 0),
-            reason=reason,
-            pnl_sol=pnl_sol,
-            pnl_pct=pnl,
-            is_paper=False,
-        )
-        state.remove_position(address)
-        state.record_trade(won=won, pnl_sol=pnl_sol)
-        journal.emit("sell", decision_id=position.get("decision_id"), mint=address, symbol=symbol, mode="live",
-                     reason=reason, pct=pct, pnl_pct=pnl, pnl_sol=pnl_sol, tx_sig=tx_sig,
-                     tokens_to_sell=tokens_to_sell, quote_out=quote.get("outAmount"),
-                     price_impact_pct=quote.get("priceImpactPct"), slippage_bps=slippage_bps)
-        state.log("SELL", f"[LIVE] {symbol} {reason} — {pnl:+.1f}% | {pnl_sol:+.3f} SOL | tx: {tx_sig[:16]}...")
-        await notify_sell(position, reason)
+        fill = await settlement.get_transaction_fill(tx_sig, wallet_address, address)
+        await finalize_live_sell(position, reason=reason, pct=pct, tx_sig=tx_sig, fill=fill)
 
     except Exception as e:
-        # CRITICAL FIX: do NOT drop the position on failed live sells
+        # Never drop a live position on an execution error
+        if state._positions.get(address, {}).get("status") != "closing_sent":
+            state.clear_closing(address)
         state.log("WARN", f"{symbol} — sell execution error: {e} (keeping position)")
         journal.emit("sell_failed", decision_id=position.get("decision_id"), mint=address, symbol=symbol,
                      reason=reason, err=str(e))
+
+
+async def finalize_live_sell(position: dict, *, reason: str, pct: float, tx_sig: str, fill: dict | None) -> None:
+    """A live sell confirmed: realized PnL from the chain when available, else from the quote."""
+    amount_sol = float(position.get("amount_sol") or 0) * (pct / 100.0)
+    if fill and not fill.get("err") and fill.get("sol_delta_lamports") is not None:
+        sol_received = fill["sol_delta_lamports"] / 1e9  # positive: wallet gained SOL (net of fee)
+        pnl_sol = sol_received - amount_sol
+        pnl_pct = (pnl_sol / amount_sol * 100.0) if amount_sol > 0 else 0.0
+        fill_source = "chain"
+        exit_price = (sol_received / abs(fill["token_delta_raw"])) if fill.get("token_delta_raw") else position.get("current_price", 0)
+    else:
+        sol_out = None
+        try:
+            sol_out = int(position.get("sell_quote_out") or 0) / 1e9
+        except (TypeError, ValueError):
+            pass
+        if sol_out:
+            pnl_sol = sol_out - amount_sol
+            pnl_pct = (pnl_sol / amount_sol * 100.0) if amount_sol > 0 else 0.0
+        else:
+            pnl_pct = float(position.get("pnl_pct") or 0)
+            pnl_sol = amount_sol * (pnl_pct / 100.0)
+        fill_source = "quote"
+        exit_price = position.get("current_price", 0)
+    try:
+        _record_sell(position, reason=reason, pct=pct, tx_sig=tx_sig, pnl_pct=pnl_pct, pnl_sol=pnl_sol,
+                     tokens_amount=int(position.get("tokens_out", 0) * (pct / 100)), price=exit_price,
+                     is_paper=False, fill_source=fill_source,
+                     sol_received=(fill or {}).get("sol_delta_lamports"), fee_lamports=(fill or {}).get("fee_lamports"))
+        await notify_sell(position, reason)
+    finally:
+        state.clear_closing(position["address"])
