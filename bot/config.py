@@ -171,6 +171,11 @@ RECONCILE_GIVE_UP_MINUTES = float(os.getenv("RECONCILE_GIVE_UP_MINUTES", "10")) 
 # synthetic outcomes to steer live thresholds.
 LEARNING_INCLUDE_SIM = os.getenv("LEARNING_INCLUDE_SIM", "false").lower() == "true"
 
+# Exit-rule sweep over journaled paths (bot/sweep.py). Curve fills use the
+# pump.fun fee and a per-leg tx cost; both are assumptions, both are printed.
+PUMP_FEE_BPS = int(os.getenv("PUMP_FEE_BPS", "100"))
+SWEEP_TX_COST_SOL = float(os.getenv("SWEEP_TX_COST_SOL", "0.000055"))
+
 # Periodic Telegram learning digest (reuses TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)
 LEARNING_DIGEST_ENABLED = os.getenv("LEARNING_DIGEST_ENABLED", "true").lower() == "true"
 LEARNING_DIGEST_HOURS = float(os.getenv("LEARNING_DIGEST_HOURS", "24"))  # stats window + default cadence

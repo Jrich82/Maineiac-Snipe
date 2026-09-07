@@ -904,7 +904,8 @@ def get_path_matrix(since: str | None = None, limit: int = 20000) -> list[dict]:
     """Rows of (decision_id, checkpoint_s, status, price, complete) for analysis."""
     conn = _get_connection()
     sql = """SELECT p.decision_id, p.checkpoint_s, p.status, p.price_sol_per_token, p.complete,
-                    d.decision, d.source, d.seen_at
+                    p.v_sol_lamports, p.v_tokens_raw, p.observed_at,
+                    d.decision, d.source, d.seen_at, d.mint, d.symbol, d.dev_buy_pct_of_curve
              FROM candidate_path p JOIN decisions d ON d.decision_id = p.decision_id"""
     args: list = []
     if since:
