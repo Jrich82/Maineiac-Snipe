@@ -1,0 +1,7 @@
+# maineiac.sh is the macOS/Linux launcher. A CRLF checkout breaks its shebang
+# ("bad interpreter: /usr/bin/env sh^M"), and Windows autocrlf would introduce
+# one, so pin shell scripts to LF regardless of platform.
+*.sh text eol=lf
+
+# Batch files are Windows-only and want CRLF.
+*.bat text eol=crlf
