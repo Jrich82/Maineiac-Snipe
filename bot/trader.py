@@ -29,6 +29,7 @@ from bot import settlement
 from bot.notifications import notify_sell
 from bot.database import save_trade
 from bot import journal
+from bot import health
 
 CHECK_INTERVAL = 10
 # Entry vs first-observed-price ratio beyond which the trader refuses to act
@@ -48,6 +49,7 @@ async def run_trader():
 
     while True:
         try:
+            health.beat("trader")
             # Finish anything left mid-flight (live buys/sells awaiting confirmation)
             try:
                 rs = await settlement.reconcile_inflight()

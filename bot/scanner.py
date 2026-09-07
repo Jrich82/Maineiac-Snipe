@@ -21,6 +21,7 @@ from bot.filters import score_token
 from bot import state
 from bot.notifications import notify_high_score_token
 from bot import journal
+from bot import health
 
 async def run_scanner(snipe_callback=None):
     """
@@ -36,6 +37,10 @@ async def run_scanner(snipe_callback=None):
         try:
             async with websockets.connect(PUMP_WS_URL) as ws:
                 print("[SCANNER] ✅ Connected. Listening for new tokens...")
+                # A connect proves the task is alive but not that the feed is
+                # delivering; only a message may refresh the liveness clock, or
+                # a socket that opens and then goes quiet would read as healthy.
+                health.note("scanner", "connected, awaiting first message")
 
                 subscribe_msg = {
                     "method": "subscribeNewToken"
@@ -43,6 +48,7 @@ async def run_scanner(snipe_callback=None):
                 await ws.send(json.dumps(subscribe_msg))
 
                 async for raw_msg in ws:
+                    health.beat("scanner", "receiving")
                     try:
                         msg = json.loads(raw_msg)
                         await handle_token(msg, ws, snipe_callback)
@@ -53,9 +59,11 @@ async def run_scanner(snipe_callback=None):
 
         except websockets.exceptions.ConnectionClosed:
             print("[SCANNER] ⚠️  Connection dropped. Reconnecting in 3s...")
+            health.note("scanner", "connection dropped, reconnecting")
             await asyncio.sleep(3)
         except Exception as e:
             print(f"[SCANNER] ⚠️  Error: {e}. Reconnecting in 5s...")
+            health.note("scanner", f"error, reconnecting: {str(e)[:120]}")
             await asyncio.sleep(5)
 
 

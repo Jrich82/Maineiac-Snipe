@@ -6,6 +6,7 @@ The dashboard makes HTTP requests here to get live data and send commands.
 
 Endpoints:
   GET  /status          → bot status, P&L, trade count, paper vs live
+  GET  /health          → loop liveness; 503 when a loop has stalled
   GET  /risk            → risk governor: drawdown, streak, size, cooldown
   GET  /limits          → hard caps: per-buy, total exposure, daily loss
   GET  /decisions       → journal: every candidate seen, with decision + raw fields
@@ -32,9 +33,11 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from bot import state
+from bot import health
 from bot.scanner import run_scanner
 from bot.trader  import run_trader
 from bot.copier  import run_copier
@@ -193,6 +196,21 @@ class BotToggle(BaseModel):
 def get_status():
     """Overall bot status, paper vs live, and performance stats."""
     return state.get_status()
+
+
+@app.get("/health")
+def get_health():
+    """
+    Loop liveness. The one endpoint worth polling from outside the process.
+
+    Returns 200 while every expected loop is beating (or still starting up) and
+    503 once any of them is past its staleness budget, so an ordinary uptime
+    monitor or `curl -fsS` catches a stall with no extra glue. The body carries
+    the same verdict in `status` either way, so the dashboard can read it
+    without treating 503 as "API down".
+    """
+    snap = health.snapshot()
+    return JSONResponse(snap, status_code=503 if snap["status"] == "stale" else 200)
 
 
 @app.get("/tokens")

@@ -104,6 +104,11 @@ def reset_for_tests() -> None:
         sniper.reset_for_tests()
     except Exception:
         pass
+    try:
+        from bot import health
+        health.reset_for_tests()
+    except Exception:
+        pass
 
 
 # ── Alpha signal poll stats ────────────────────────────────
