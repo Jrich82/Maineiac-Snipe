@@ -161,6 +161,15 @@ PATH_LOG_MAX_OPEN = int(os.getenv("PATH_LOG_MAX_OPEN", "2000"))
 # STRANDED (logged CRITICAL + Telegram). The position is kept, not sold.
 NO_PRICE_STRANDED_MINUTES = int(os.getenv("NO_PRICE_STRANDED_MINUTES", "30"))
 
+# Loop liveness (bot/health.py). The background loops cannot crash, so a stall
+# is silent; these are the budgets after which GET /health calls a loop stale.
+# Each is generous next to its real cadence (trader 10s, journal 5s, and
+# pump.fun launches arrive many per second).
+HEALTH_SCANNER_STALE_SECONDS = int(os.getenv("HEALTH_SCANNER_STALE_SECONDS", "300"))
+HEALTH_TRADER_STALE_SECONDS = int(os.getenv("HEALTH_TRADER_STALE_SECONDS", "60"))
+HEALTH_JOURNAL_STALE_SECONDS = int(os.getenv("HEALTH_JOURNAL_STALE_SECONDS", "60"))
+HEALTH_DEFAULT_STALE_SECONDS = int(os.getenv("HEALTH_DEFAULT_STALE_SECONDS", "900"))
+
 # Live execution settlement (bot/settlement.py)
 CONFIRM_TIMEOUT_SECONDS = float(os.getenv("CONFIRM_TIMEOUT_SECONDS", "30"))   # bounded wait per tx
 CONFIRM_POLL_SECONDS = float(os.getenv("CONFIRM_POLL_SECONDS", "1.0"))

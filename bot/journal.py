@@ -354,6 +354,7 @@ async def run_path_logger():
     """Background task: tick every PATH_TICK_SECONDS. Never crashes the bot."""
     import asyncio
     from bot import state
+    from bot import health
     if not _enabled():
         state.log("INFO", "Journal disabled (JOURNAL_ENABLED=false)")
         return
@@ -365,9 +366,17 @@ async def run_path_logger():
             try:
                 st = await path_tick(client=client)
                 if st["errors"]:
+                    # The loop is alive but not doing its job — almost always a
+                    # dead or throttled RPC. Deliberately not a beat: a journal
+                    # that cannot read the chain must surface as stale, because
+                    # a run that collects no price paths produces nothing.
                     state.log("WARN", f"Journal path tick: {st}")
+                    health.note("journal", f"tick errors: {st}")
+                else:
+                    health.beat("journal", f"due={st['due']} written={st['written']}")
             except Exception as e:
                 state.log("WARN", f"Journal path logger error: {e}")
+                health.note("journal", f"error: {str(e)[:120]}")
             await asyncio.sleep(tick)
 
 

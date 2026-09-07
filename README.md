@@ -4,9 +4,9 @@ A Solana memecoin trading bot with a pump.fun scanner, paper trading, hard loss 
 
 ## Status
 
-Honest state of the repo as of the merge of [PR #11](https://github.com/Jrich82/Maineiac-Snipe/pull/11) (2026-09-07). Read this before the feature table below.
+Honest state of the repo as of the loop-liveness branch (2026-09-07). Read this before the feature table below.
 
-**Works, and is covered by offline tests (123 tests, run in GitHub Actions on every push)**
+**Works, and is covered by offline tests (181 tests, run in GitHub Actions on every push)**
 
 - Paper trading with the dual live gate (`PAPER_MODE=false` **and** `CONFIRM_LIVE=YES` are both required for real funds). Paper refuses to buy or sell when Jupiter has no route instead of inventing a fill.
 - Hard loss caps on every buy from every source: per-buy, total exposure, and daily realized loss. They cannot be disabled by env.
@@ -14,6 +14,7 @@ Honest state of the repo as of the merge of [PR #11](https://github.com/Jrich82/
 - Journal: one `decisions` row per candidate seen (bought or not) with the raw PumpPortal fields, plus the bonding-curve price at +30s, +1m, +5m, +15m, +60m for every tracked candidate. `python -m bot.journal --summary` gives the base rate any entry rule must beat.
 - Live execution lifecycle `pending → sent → open`: the position row is written before the broadcast, confirmed via `getSignatureStatuses`, filled from the transaction's balance changes, and a reconciler finishes anything left in flight. Sells follow the same path. Exactly one seller can claim a position; a position is sold only in the mode it was opened in; the dedup set survives restarts.
 - Persistence, learner, risk governor, Telegram digest, alpha URL parsing, and analytics, with sim-replay rows excluded from all of them unless `LEARNING_INCLUDE_SIM=true`.
+- Loop liveness: the scanner, trader, and journal loops each record a heartbeat, and `GET /health` reports how long ago, against a per-loop budget. It answers **503** once one is stale, so `curl -fsS` or an uptime monitor catches a stall with no glue. `maineiac status` prints the same verdict. The loops are written so they cannot crash, which means a stall would otherwise be completely silent — a socket that stays open but stops delivering looks exactly like a quiet market.
 
 **Fixed in PR #11 (previously would have lost money)**
 
@@ -42,7 +43,7 @@ Honest state of the repo as of the merge of [PR #11](https://github.com/Jrich82/
 | 📄 **Paper Trading** | Simulated buys/sells with Jupiter quotes — default ON, no PRIVATE_KEY needed |
 | **Confirmed Execution** | Live buys/sells are confirmed on-chain and filled from the transaction, with a reconciler for anything left in flight |
 | 🔍 **Pump.fun Scanner** | Real-time new token detection via WebSocket |
-| 📊 **Scoring** | 0-100 score. **Currently fed no real safety data from pump.fun** (see Status); every pump.fun token scores 30 |
+| 📊 **Scoring** | 0-100 score. **Currently fed no real safety data from pump.fun** (see Status); every pump.fun token scores at most 10 against `MIN_SCORE=65` |
 | ⚡ **Auto Sniper** | Buys via Jupiter swap when score ≥ `MIN_SCORE`. **Cannot trigger from pump.fun at defaults** (see Status); manual and alpha paths work |
 | 🎯 **Auto TP/SL** | Take profit and stop loss watcher with auto-sell |
 | 👁 **Copy Trading** | **Off by default and non-functional** (parsing bugs, see Status). `COPY_TRADING_ENABLED=false` |
@@ -183,6 +184,7 @@ Enable ALPHA_ENABLED=true to poll **maineiac-alpha** (ALPHA_BASE_URL, default ht
 | Method | Path | Description |
 |---|---|---|
 | GET | `/status` | Bot status and session stats |
+| GET | `/health` | Loop liveness; **503** once a loop has stalled |
 | GET | `/alpha` | Alpha poll stats (if enabled) |
 | GET | `/limits` | Hard loss caps and current headroom |
 | GET | `/decisions` | Journal: every candidate seen, decision, raw PumpPortal fields |

@@ -7,8 +7,8 @@ Commands
   start        Start the bot API and the dashboard, open the browser, stop both on Ctrl+C
   api          Start only the bot API (uvicorn on 127.0.0.1:8000)
   dashboard    Start only the dashboard (npm run dev)
-  doctor       Preflight: Python, packages, .env, mode, caps, RPC, Jupiter key, node, token, DB
-  status       Ask the running bot for mode, balance, limits, risk governor, 24h journal
+  doctor       Preflight: Python, packages, .env, mode, caps, live RPC call, Jupiter key, node, token, DB
+  status       Ask the running bot for mode, balance, limits, risk governor, loop health, 24h journal
   summary      Journal base rate: python -m bot.journal --summary (accepts its flags)
   sweep        Exit-rule sweep: python -m bot.sweep (accepts its flags)
   verify       Live check of the bonding-curve decoder (needs RPC access)
@@ -56,6 +56,49 @@ def _tcp_ok(host: str, port: int, timeout: float = 4.0) -> bool:
             return True
     except OSError:
         return False
+
+
+# Placeholder values shipped in .env.example. A URL still carrying one is the
+# single most common reason a paper run silently collects no price paths.
+_RPC_PLACEHOLDERS = ("your_key_here", "your-key-here", "YOUR_API_KEY", "<your")
+
+
+def _rpc_probe(url: str, timeout: float = 8.0) -> tuple[str, str]:
+    """
+    (level, detail) from a real getSlot call.
+
+    A TCP connect to host:443 proves only that the provider's front door is up;
+    it passes just as happily with a placeholder API key, which then fails on
+    every actual call. The journal reads bonding-curve accounts over this URL,
+    so a key that does not work means a paper run that records candidates and
+    no price paths — and nothing else in the preflight would catch it.
+    """
+    import httpx
+    if not url.strip():
+        return "FAIL", "RPC_URL is empty"
+    if any(ph in url for ph in _RPC_PLACEHOLDERS):
+        return "FAIL", "RPC_URL still has the .env.example placeholder key — put a real one in .env"
+    try:
+        r = httpx.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "getSlot", "params": []},
+                       timeout=timeout)
+    except Exception as e:
+        return "FAIL", f"unreachable: {type(e).__name__}: {str(e)[:100]}"
+    if r.status_code in (401, 403):
+        return "FAIL", f"HTTP {r.status_code} — the RPC provider rejected the API key"
+    if r.status_code == 429:
+        return "WARN", "HTTP 429 — rate limited by the RPC provider (free tier quota?)"
+    if r.status_code >= 400:
+        return "FAIL", f"HTTP {r.status_code}: {r.text[:100]}"
+    try:
+        body = r.json()
+    except Exception:
+        return "FAIL", f"non-JSON response: {r.text[:100]}"
+    if isinstance(body, dict) and body.get("error"):
+        return "FAIL", f"rpc error: {str(body['error'])[:120]}"
+    slot = (body or {}).get("result")
+    if not isinstance(slot, int):
+        return "FAIL", f"unexpected response: {str(body)[:120]}"
+    return "PASS", f"getSlot ok — slot {slot:,}"
 
 
 def doctor_checks(*, network: bool = True) -> list[dict]:
@@ -127,10 +170,15 @@ def doctor_checks(*, network: bool = True) -> list[dict]:
         try:
             from urllib.parse import urlparse
             u = urlparse(cfg.RPC_URL)
-            host, port = u.hostname or "", u.port or (443 if u.scheme == "https" else 80)
-            out.append(_check("PASS" if _tcp_ok(host, port) else "WARN", "rpc reach", f"{host}:{port}"))
+            host = u.hostname or "?"
+            level, detail = _rpc_probe(cfg.RPC_URL)
+            out.append(_check(level, "rpc", f"{host} — {detail}"))
+            if level == "FAIL":
+                out.append(_check("INFO", "rpc why",
+                                  "the journal reads bonding-curve prices over this URL; without it a paper "
+                                  "run records candidates but no price paths, and summary/sweep have nothing"))
         except Exception as e:
-            out.append(_check("WARN", "rpc reach", f"could not test: {e}"))
+            out.append(_check("WARN", "rpc", f"could not test: {e}"))
         out.append(_check("PASS" if _tcp_ok("pumpportal.fun", 443) else "WARN", "pumpportal reach", "pumpportal.fun:443"))
         out.append(_check("PASS" if _tcp_ok("api.jup.ag", 443) else "WARN", "jupiter reach", "api.jup.ag:443"))
 
@@ -299,10 +347,12 @@ def cmd_status(args) -> int:
             risk = c.get(f"{base}/risk").json()
             pos = c.get(f"{base}/positions").json()
             js = c.get(f"{base}/journal/summary", params={"hours": 24}).json()
+            hp = c.get(f"{base}/health").json()   # 503 when stale; body is the same either way
     except Exception as e:
         _print(f"Bot API not reachable at {base} ({e}). Start it with: python -m bot.cli start"); return 1
     if args.json:
-        _print(json.dumps({"status": st, "limits": lim, "risk": risk, "positions": pos, "journal_24h": js}, indent=2, default=str))
+        _print(json.dumps({"status": st, "limits": lim, "risk": risk, "positions": pos,
+                           "journal_24h": js, "health": hp}, indent=2, default=str))
         return 0
     _print(f"Mode:        {st.get('trading_mode', '?').upper()}   active={st.get('active')}   since {st.get('started_at')}")
     if st.get("paper_mode"):
@@ -315,6 +365,17 @@ def cmd_status(args) -> int:
            + ("  DAILY LOSS CAP HIT" if lim.get("daily_loss_hit") else ""))
     _print(f"Governor:    {'RESTRICTED' if risk.get('restricted') else 'normal'}  dd {risk.get('drawdown_sol')} SOL  "
            f"streak {risk.get('loss_streak')}  size x{risk.get('size_multiplier')}  {risk.get('reason')}")
+    loops = hp.get("loops") or {}
+    def _age(name: str) -> str:
+        row = loops.get(name) or {}
+        a = row.get("age_seconds")
+        return f"{name} {a:.0f}s ago" if isinstance(a, (int, float)) else f"{name} {row.get('status', '?')}"
+    crit = [n for n, r in loops.items() if r.get("critical")]
+    _print(f"Health:      {hp.get('status', '?').upper()}   " + "  ".join(_age(n) for n in sorted(crit)))
+    for name in sorted(hp.get("stale") or []):
+        row = loops.get(name) or {}
+        _print(f"  STALLED    {name}: no beat for {row.get('age_seconds', '?')}s "
+               f"(budget {row.get('stale_after_seconds')}s) {row.get('detail', '')}")
     dec = js.get("decisions") or {}
     _print(f"Journal 24h: {sum(dec.values())} candidates seen  {dec}")
     for cp, row in (js.get("by_checkpoint") or {}).items():
@@ -363,8 +424,13 @@ def cmd_wipe_sim(args) -> int:
 
 
 def cmd_test(args) -> int:
+    # The suite's log lines contain emoji. A stock Windows console is cp1252,
+    # so without this the child dies on print() and reports dozens of bogus
+    # UnicodeEncodeError failures in tests that are actually fine. CI runs on
+    # Linux, where UTF-8 is the default, so it never sees this.
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     return subprocess.call([sys.executable, "-m", "unittest", "discover", "-s", "tests"] + (["-v"] if args.verbose else []),
-                           cwd=str(ROOT))
+                           cwd=str(ROOT), env=env)
 
 
 def cmd_help(args) -> int:

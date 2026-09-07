@@ -19,7 +19,8 @@ You do **not** need a private key, a Helius URL, or Telegram to run in paper mod
 |---|---|
 | Start everything (API, dashboard, browser) | `maineiac start` or double-click `START.bat` |
 | Stop everything | `Ctrl+C` in the start window |
-| Is it healthy? What is it doing? | `maineiac status` |
+| Is it healthy? What is it doing? | `maineiac status` (the **Health** line is the one that matters on a long run) |
+| Machine-readable liveness for a monitor | `curl -fsS http://127.0.0.1:8000/health` (exit code is non-zero once a loop stalls) |
 | Preflight before starting | `maineiac doctor` |
 | Base rate from the journal | `maineiac summary` (or `maineiac summary -- --hours 24`) |
 | Which exit rule would have worked? | `maineiac sweep` (or `maineiac sweep -- --size 0.5 --hours 72`) |
@@ -28,7 +29,7 @@ You do **not** need a private key, a Helius URL, or Telegram to run in paper mod
 | Run the tests | `maineiac test` |
 | Remove synthetic sim trades | `maineiac wipe-sim` |
 
-Dashboard: http://localhost:5173. API: http://127.0.0.1:8000 (`/status`, `/limits`, `/risk`, `/decisions`, `/journal/summary`).
+Dashboard: http://localhost:5173. API: http://127.0.0.1:8000 (`/status`, `/health`, `/limits`, `/risk`, `/decisions`, `/journal/summary`).
 
 ## 3. The recommended plan right now
 
@@ -50,12 +51,16 @@ Dashboard: http://localhost:5173. API: http://127.0.0.1:8000 (`/status`, `/limit
 | **Position status** | `pending` (row written, not yet sent) → `sent` (broadcast, awaiting confirmation) → `open` → `closing_sent` (sell broadcast) → removed. Only `open` positions are priced and sold. |
 | **STRANDED** | An open position with no price for `NO_PRICE_STRANDED_MINUTES`. Kept, flagged, Telegram-alerted. Usually a rug with no route. |
 | **Reconciler** | Runs every trader tick and at startup. Finishes anything left `sent` / `closing_sent` by asking the chain what happened. |
+| **Heartbeat / stale** | Each loop records a beat per pass. `GET /health` reports the age against a budget (scanner 300s, trader 60s, journal 60s) and answers 503 once one is past it. A scanner *reconnect* is not a beat: a socket that opens and then goes quiet is the failure being looked for. |
 | **Sweep** | Replays journaled paths with curve-math fills under a grid of exit rules. Ranked by median then p10, never mean. |
 
 ## 5. FAQ
 
 **Why does every pump.fun token score 10, and why does the bot never auto-snipe?**
 By design, for now. PumpPortal's feed gives exactly one scorable signal (market cap in SOL). The old scorer awarded 30 points for "0% tax" and 30 for "LP locked" on fields the feed never sends; that was removed. Until scoring is rebuilt on journal data, `MIN_SCORE=65` is unreachable from the scanner. Manual snipes from the dashboard still work and still go through the hard limits.
+
+**How do I know the paper run is actually still collecting?**
+`maineiac status` — the **Health** line. `OK` means the scanner, trader, and journal loops all beat inside their budgets. `STALE` names the loop that stopped and how long ago. This matters because the loops are written so they cannot crash: if PumpPortal stops delivering on an open socket, or the RPC starts failing, the bot keeps running and quietly records nothing. For an unattended run, point any uptime monitor at `GET /health` — it returns 503 when stale.
 
 **Is the bot broken because nothing is being bought?**
 No. In the recommended plan (`AUTO_SNIPE=false`) it should buy nothing. Check `maineiac status`: the "Journal 24h" line should show candidates accumulating. If it shows zero after ten minutes, see Troubleshooting.
@@ -101,7 +106,10 @@ You're on the keyless tier (0.5 requests/second). Get a free key at portal.jup.a
 | Dashboard buttons do nothing / console shows `401` | Dashboard started before the token existed | Stop the dashboard, `maineiac token` to confirm it exists, `maineiac dashboard` again |
 | `415` on a POST | Request wasn't JSON | Use the dashboard, or `curl -H "Content-Type: application/json"` with the bearer token |
 | `421 misdirected request` | Host header not localhost (reverse proxy, odd hostname) | Use `http://localhost:8000` or add the host to `API_ALLOWED_HOSTS` |
-| No candidates in the journal after 10 min | PumpPortal WebSocket unreachable, or scanner stalled | `maineiac doctor` → `pumpportal reach`; check the API window for `[SCANNER]` lines; restart |
+| No candidates in the journal after 10 min | PumpPortal WebSocket unreachable, or scanner stalled | `maineiac status` → Health line; `maineiac doctor` → `pumpportal reach`; check the API window for `[SCANNER]` lines; restart |
+| Health says `STALE scanner` | Socket open but no messages, or the feed dropped | Restart the bot. If it recurs, PumpPortal is the suspect — the reconnect is automatic, a stall is not |
+| Health says `STALE journal` | Path ticks are erroring — almost always the RPC | `maineiac doctor` → `rpc`. A journal that cannot read the chain records candidates with no price paths, which makes the whole run useless |
+| `[FAIL] rpc ... placeholder key` | `.env` still has the `.env.example` RPC_URL | Put a real Helius/QuickNode key in `RPC_URL`. Paper mode needs it too: curve prices come from the RPC |
 | `Jupiter rate limit (429)` in the log | Keyless tier | Set `JUPITER_API_KEY` |
 | `blocked by hard limits: ...` | A cap did its job | Read the reason; raise the cap only if you mean it; daily loss resets at 00:00 UTC |
 | `Risk governor blocked snipe` | Loss streak / drawdown cooldown | Wait out `RISK_COOLDOWN_MINUTES`, or set `RISK_GOVERNOR_ENABLED=false` (the hard limits still apply) |
