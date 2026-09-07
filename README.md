@@ -79,6 +79,7 @@ maineiac-snipe/
 │   ├── limits.py         ← Hard loss caps (per-buy, exposure, daily loss)
 │   ├── journal.py        ← Decision record + forward price path + summary CLI
 │   ├── sweep.py          ← Exit-rule sweep over journaled paths (curve-math fills)
+│   ├── cli.py            ← The `maineiac` command (start, doctor, status, ...)
 │   ├── settlement.py     ← Live tx send / confirm / fill readback / reconciler
 │   ├── risk_governor.py  ← Drawdown / loss-streak brake on auto entries
 │   ├── digest.py         ← Periodic Telegram learning digest
@@ -91,6 +92,9 @@ maineiac-snipe/
 ├── tests/                ← offline tests (run: python -m unittest discover -s tests)
 ├── review/agents/        ← Five panel reports behind REVIEW.md
 ├── .github/workflows/    ← CI: runs the test suite on every push
+├── maineiac.bat / .sh    ← shortcut: maineiac start | doctor | status | summary | sweep | verify
+├── START.bat             ← double-click: preflight + API + dashboard + browser
+├── CHEATSHEET.md         ← commands, FAQ, troubleshooting
 ├── fixtures/
 │   └── sim_fixtures.json ← Optional paper-replay candidate fixtures
 ├── dashboard/
@@ -105,30 +109,24 @@ maineiac-snipe/
 
 ## Quick Start
 
-### 1. Configure your .env
-```powershell
-copy .env.example .env
-# Edit .env with your PRIVATE_KEY and RPC_URL
-```
+One command does everything. Windows: `maineiac <command>` (or double-click `START.bat`). macOS/Linux: `./maineiac.sh <command>`. Full command list, FAQ, and troubleshooting: **[CHEATSHEET.md](CHEATSHEET.md)**.
 
-### 2. Install Python packages
 ```powershell
 pip install -r requirements.txt
+copy .env.example .env             # paper mode by default; nothing to edit to start
+cd dashboard && npm install && cd ..
+maineiac doctor                    # preflight: fix any FAIL line
+maineiac start                     # bot API + dashboard + browser; Ctrl+C stops both
 ```
 
-### 3. Run the bot + API
+Then: `maineiac status` (what is it doing), `maineiac summary` (journal base rate), `maineiac sweep` (exit-rule table), `maineiac verify` (check the curve decoder on day one).
+
+Manual equivalents, if you prefer them:
+
 ```powershell
-uvicorn api.server:app --host 127.0.0.1 --port 8000
+uvicorn api.server:app --host 127.0.0.1 --port 8000     # bot API
+cd dashboard && npm run dev                              # dashboard → http://localhost:5173
 ```
-
-### 4. Run the dashboard (separate terminal)
-```powershell
-cd dashboard
-npm install
-npm run dev
-```
-Open http://localhost:5173
-
 
 ### Seed learning (paper replay)
 ```powershell

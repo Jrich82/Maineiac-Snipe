@@ -179,6 +179,8 @@ The same token bought manually from the dashboard gets score 100 (manual snipes 
 
 ## PART 4 — RUNNING THE BOT
 
+**Shortcut:** `maineiac start` (or double-click `START.bat`) runs the preflight, starts the bot and the dashboard, and opens the browser. `maineiac doctor`, `maineiac status`, `maineiac summary`, `maineiac sweep`, `maineiac verify` cover the rest. See [CHEATSHEET.md](CHEATSHEET.md) for the FAQ and troubleshooting table. The manual steps below still work.
+
 ### Starting the bot
 Open PowerShell as Administrator, then:
 
