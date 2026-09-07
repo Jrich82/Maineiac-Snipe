@@ -133,7 +133,6 @@ class TestLiveEntryPriceUnits(TradingCoreBase):
 
         with mock.patch.object(sniper, "is_paper_mode", return_value=False), \
              mock.patch.object(sniper, "is_live_trading", return_value=True), \
-             mock.patch.object(sniper, "DEVNET_MODE", False), \
              mock.patch.object(sniper, "_load_keypair", return_value=Keypair()), \
              mock.patch.object(sniper.httpx, "AsyncClient", _FakeJupiterClient), \
              mock.patch("solders.transaction.VersionedTransaction", _FakeVersionedTransaction), \

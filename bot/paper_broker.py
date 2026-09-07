@@ -18,7 +18,7 @@ HTTP_TRANSPORT: httpx.AsyncBaseTransport | None = None
 
 from bot.config import (
     BUY_AMOUNT_SOL, SLIPPAGE_PERCENT, SOL_MINT,
-    JUPITER_QUOTE_URL, PAPER_STARTING_SOL, is_paper_mode,
+    JUPITER_QUOTE_URL, PAPER_STARTING_SOL, is_paper_mode, jupiter_headers,
 )
 from bot import database as db
 from bot import state
@@ -111,7 +111,7 @@ class PaperBroker:
             return None
         slippage_bps = int(SLIPPAGE_PERCENT * 100)
         try:
-            async with httpx.AsyncClient(timeout=8, transport=HTTP_TRANSPORT) as client:
+            async with httpx.AsyncClient(timeout=8, transport=HTTP_TRANSPORT, headers=jupiter_headers()) as client:
                 resp = await client.get(JUPITER_QUOTE_URL, params={
                     "inputMint": SOL_MINT,
                     "outputMint": token_address,
@@ -133,7 +133,7 @@ class PaperBroker:
             return None
         slippage_bps = int(SLIPPAGE_PERCENT * 100)
         try:
-            async with httpx.AsyncClient(timeout=8, transport=HTTP_TRANSPORT) as client:
+            async with httpx.AsyncClient(timeout=8, transport=HTTP_TRANSPORT, headers=jupiter_headers()) as client:
                 resp = await client.get(JUPITER_QUOTE_URL, params={
                     "inputMint": token_address,
                     "outputMint": SOL_MINT,
@@ -212,6 +212,8 @@ class PaperBroker:
             "curve_pct": float(token.get("curve_pct") or 0),
             "wallet": token.get("wallet") or token.get("copy_wallet") or "",
             "copy_wallet": token.get("copy_wallet") or token.get("wallet") or "",
+            "bonding_curve": token.get("bonding_curve") or "",
+            "market_cap_sol": token.get("market_cap_sol"),
         }
         state.log(
             "BUY",

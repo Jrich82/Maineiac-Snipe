@@ -25,13 +25,12 @@ Honest state of the repo as of the merge of [PR #11](https://github.com/Jrich82/
 
 **Known not working or unverified. Do not rely on these.**
 
-- **Pump.fun auto-snipe cannot fire.** The scorer reads `holderCount`, `lpLocked`, `buyTax`, `sellTax`, which PumpPortal's `newToken` payload does not contain, so every pump.fun token scores exactly 30 against `MIN_SCORE=65`. The "0% tax" bonus is awarded for missing data on a venue with no tax mechanism. Rebuilding scoring on fields that exist (`initialBuy` share of curve, creator history, `vSolInBondingCurve`, socials in metadata) is pending the journal data.
-- **Copy trading cannot fire.** The copier reads `accountKeys` from a `logsNotification` that does not carry it and looks for `outputMint` in program logs where it does not appear. If those two parses were fixed without a per-wallet budget it would blind-buy 0.5 SOL on every swap, sells included, of a watched wallet. Leave it off.
+- **Pump.fun auto-snipe cannot fire, by design for now.** The scorer is fail-closed: it awards nothing for fields the feed does not send, and PumpPortal's `newToken` payload provides only market cap, so a pump.fun token scores at most 10 against `MIN_SCORE=65`. Rebuilding scoring on fields that exist (`initialBuy` share of curve, creator history, `vSolInBondingCurve`, socials in metadata) is pending the journal data.
+- **Copy trading is off by default and cannot fire if enabled.** The copier reads `accountKeys` from a `logsNotification` that does not carry it and looks for `outputMint` in program logs where it does not appear. If those two parses were fixed without a per-wallet budget it would blind-buy 0.5 SOL on every swap, sells included, of a watched wallet. It is not started unless `COPY_TRADING_ENABLED=true`.
 - **Alpha auto-snipe is unreachable at default thresholds** (alpha candidates score about 20 plus `alpha_score × 5`).
 - **The live path has not been run against mainnet.** Every live-path test runs against fakes. Test it with a tiny amount first.
 - **The bonding-curve account decoding has not been checked against a live account.** Spot-check one `candidate_path` row against Solscan on the first run.
-- Jupiter's keyless tier is throttled to 0.5 requests/second; five open positions polled every 10 seconds saturate it. `JUPITER_API_KEY` is not wired yet. `/swap/v1` is marked unmaintained by Jupiter.
-- `market_cap` is `marketCapSol × 150` (hard-coded SOL price). `curve_pct` on the token dict is a raw token count, not a percentage.
+- Jupiter's keyless tier is throttled to 0.5 requests/second and `/swap/v1` is marked unmaintained. `JUPITER_API_KEY` is now sent when set, 429s are logged instead of swallowed, and the endpoint URLs can be overridden for Swap V2. Open positions still on their bonding curve are priced from the curve account, not Jupiter, so the throttle no longer affects stop-losses on fresh tokens; graduated tokens still use Jupiter.
 - Learner recommendations, per-wallet adjustments, and hour/day-of-week buckets fit noise at their current sample floors; treat `GET /learning` as descriptive, not prescriptive.
 
 **Recommended way to run it today:** paper mode, `AUTO_SNIPE=false`, for two to four weeks, then read `python -m bot.journal --summary` and decide with data whether to rebuild the entry around the Pump program or repurpose the stack (see `REVIEW.md` §3.1 and §3.2, Action 5).
@@ -46,12 +45,13 @@ Honest state of the repo as of the merge of [PR #11](https://github.com/Jrich82/
 | 📊 **Scoring** | 0-100 score. **Currently fed no real safety data from pump.fun** (see Status); every pump.fun token scores 30 |
 | ⚡ **Auto Sniper** | Buys via Jupiter swap when score ≥ `MIN_SCORE`. **Cannot trigger from pump.fun at defaults** (see Status); manual and alpha paths work |
 | 🎯 **Auto TP/SL** | Take profit and stop loss watcher with auto-sell |
-| 👁 **Copy Trading** | Mirror trades from wallets you choose. **Non-functional** (parsing bugs, see Status); leave wallets unwatched |
+| 👁 **Copy Trading** | **Off by default and non-functional** (parsing bugs, see Status). `COPY_TRADING_ENABLED=false` |
 | 📱 **Telegram Alerts** | Real-time notifications for snipes, sells, and high-score tokens |
 | 💾 **SQLite Persistence** | Positions and trade history survive bot restarts |
 | 📈 **Analytics** | Win rate, avg profit, best/worst trade, PnL over time |
 | **Continuous Learning** | Soft source score boosts from closed-trade outcomes + /learning recommendations (descriptive at current sample sizes) |
 | **Hard Loss Limits** | Per-buy, total exposure, and daily loss caps on every entry path; cannot be disabled |
+| **Curve Pricing** | Positions on the bonding curve are priced from the curve account (one RPC read, no Jupiter rate limit) |
 | **Journal** | Every candidate seen, bought or not, plus its forward price path from the bonding curve |
 | **API Gate** | Host allow-list, JSON-only mutations, bearer token on every POST/DELETE |
 | **Paper Replay Sim** | Synthetic closed trades as test fixtures (`python -m bot.sim_replay`). Excluded from learning unless `LEARNING_INCLUDE_SIM=true` |
@@ -152,26 +152,22 @@ You'll get alerts for: new snipes, TP/SL sells, high-score token sightings, bot 
 
 ---
 
-## Scoring System (v2)
+## Scoring (fail-closed)
 
-| Signal | Points | Why |
+Only signals actually present on a candidate contribute. A missing field is unknown and scores nothing. PumpPortal's `newToken` payload provides exactly one scorable signal today, so a pump.fun token can score at most 10 and **auto-snipe cannot fire from the scanner at `MIN_SCORE=65`**. That is deliberate until scoring is rebuilt on journal data (creator buy share, creator history, `vSolInBondingCurve`, socials).
+
+| Signal | Points | Provided by |
 |---|---|---|
-| LP Locked | +30 | Can't pull liquidity |
-| 0% buy tax | +15 | Not a honeypot |
-| 0% sell tax | +15 | You can actually sell |
-| Enough holders | +10 | Not one person pumping |
-| Market cap OK | +10 | Not already pumped |
-| Token age >10m | +10 | Survived initial dump window |
-| Top holder <20% | +10 | No whale domination |
-| Clean deployer | +5 | No rug history |
-| High taxes | -25 | Classic rugpull sign |
-| Honeypot risk | -30 | Can't sell |
-| Very new (<5m) | -15 | Too early, high risk |
-| Top holder >50% | -20 | Whale can dump |
-| Sketchy deployer | -15 | Serial rugger |
+| Market cap ≤ `MAX_MARKET_CAP_SOL` (300 SOL) | +10 / −10 above | PumpPortal (`marketCapSol`) |
+| Holder count | +10 / +5 / −10 (zero) | nothing yet |
+| Token age | +10 / +5 / −15 (<5 min) | nothing yet |
+| Top holder % | +10 / +3 / −20 (>50%) | nothing yet |
+| Deployer rug history | +5 / −5 / −15 | nothing yet |
+| Explicit buy/sell tax > 5% / > 10% | −25 / −30 | nothing yet (pump.fun tokens have no tax mechanism) |
+
+Removed: the +30 for "0% taxes" and +30 for "LP locked" that were awarded for fields the feed never sent. Pump.fun bonding-curve tokens have no LP to lock, and post-migration pump.fun burns the LP, so the flag never discriminated.
 
 ---
-
 
 ## Alpha Signals (Optional)
 
@@ -324,7 +320,6 @@ The API is local-only and every `POST`/`DELETE` requires `Authorization: Bearer 
 - Keep `MAX_TOTAL_EXPOSURE_SOL` and `MAX_DAILY_LOSS_SOL` at or below what you are prepared to lose in a day
 - Keep PAPER_MODE=true until you are ready for real funds
 - Live requires PAPER_MODE=false AND CONFIRM_LIVE=YES
-- Use DEVNET_MODE=true as an extra dry-run when live is enabled
 - Never share your `.env` file
 - Memecoins are extremely high risk — only risk what you can lose
 

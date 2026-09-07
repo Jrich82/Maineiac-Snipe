@@ -1,10 +1,11 @@
-solana>=0.36
-solders>=0.21
-fastapi>=0.120
-uvicorn>=0.30
-websockets>=13
-httpx>=0.27
-aiohttp>=3.10
-anchorpy>=0.21
-python-dotenv>=1.0
-base58>=2.1
+# Pinned. An unpinned `solana>=0.36` previously resolved to 0.40, which moved
+# TxOpts and broke every live send on a fresh install. Bump deliberately, run
+# the test suite, then commit. anchorpy and aiohttp were removed: never imported.
+solana==0.40.3
+solders==0.29.0
+fastapi==0.141.1
+uvicorn==0.52.4
+websockets==17.1
+httpx==0.28.1
+python-dotenv==1.2.3
+base58==2.1.1

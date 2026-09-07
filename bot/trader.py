@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from bot.config import (
     TAKE_PROFIT_PERCENT, STOP_LOSS_PERCENT, SOL_MINT,
     JUPITER_QUOTE_URL, JUPITER_SWAP_URL, SLIPPAGE_PERCENT,
-    NO_PRICE_STRANDED_MINUTES,
+    NO_PRICE_STRANDED_MINUTES, jupiter_headers,
     is_paper_mode, is_live_trading,
 )
 from bot import state
@@ -81,8 +81,12 @@ async def check_position(position: dict, price_fn=None):
     if entry <= 0 or not _sellable(position):
         return
 
-    price_fn = price_fn or get_token_price
-    current_price = await price_fn(address)
+    if price_fn is not None:
+        current_price = await price_fn(address)
+    elif position.get("bonding_curve"):
+        current_price = await get_token_price(address, bonding_curve=position["bonding_curve"])
+    else:
+        current_price = await get_token_price(address)
     if current_price is None:
         _note_no_price(position)
         return
@@ -164,24 +168,65 @@ def _note_no_price(position: dict) -> None:
             pass
 
 
-async def get_token_price(token_address: str) -> float | None:
-    """Get current token price in SOL per raw token unit using Jupiter's quote API."""
+_last_429_log = 0.0
+
+
+async def get_token_price(token_address: str, bonding_curve: str | None = None) -> float | None:
+    """
+    Current price in SOL per raw token unit.
+
+    Tokens still on their pump.fun bonding curve are priced straight from the
+    curve account (one RPC read, no Jupiter, no rate limit, and a rug shows as
+    a real price instead of "no route"). Graduated tokens (curve complete) and
+    tokens without a known curve fall back to a Jupiter dust quote.
+    """
+    if bonding_curve:
+        try:
+            p = await _curve_price(bonding_curve)
+            if p is not None:
+                return p
+        except Exception:
+            pass
+    return await _jupiter_price(token_address)
+
+
+async def _curve_price(bonding_curve: str) -> float | None:
+    """SOL per raw unit from the bonding-curve reserves; None if complete or unreadable."""
+    from bot import journal
+    accounts = await journal.fetch_accounts([bonding_curve])
+    acct = accounts[0] if accounts else None
+    if not acct or not acct.get("data"):
+        return None
+    dec = journal.decode_bonding_curve(acct["data"][0])
+    if dec["complete"] or not dec["v_tokens_raw"]:
+        return None
+    return (dec["v_sol_lamports"] / 1e9) / dec["v_tokens_raw"]
+
+
+async def _jupiter_price(token_address: str) -> float | None:
+    """Jupiter quote for 1,000,000 raw units → SOL per raw unit. None on any failure."""
+    global _last_429_log
     try:
-        async with httpx.AsyncClient(timeout=5, transport=HTTP_TRANSPORT) as client:
+        async with httpx.AsyncClient(timeout=5, transport=HTTP_TRANSPORT, headers=jupiter_headers()) as client:
             resp = await client.get(JUPITER_QUOTE_URL, params={
                 "inputMint":   token_address,
                 "outputMint":  SOL_MINT,
                 "amount":      1_000_000,
                 "slippageBps": 500,
             })
+            if resp.status_code == 429:
+                import time
+                if time.monotonic() - _last_429_log > 60:
+                    _last_429_log = time.monotonic()
+                    state.log("WARN", "Jupiter rate limit (429) on price polls. Keyless tier is 0.5 req/s; "
+                                      "set JUPITER_API_KEY. Treating as no price this tick.")
+                return None
             resp.raise_for_status()
             data = resp.json()
-
             if "outAmount" in data:
                 sol_out = int(data["outAmount"]) / 1e9
                 return sol_out / 1_000_000
             return None
-
     except Exception:
         return None
 
@@ -283,7 +328,7 @@ async def sell_position(position: dict, reason: str = "MANUAL", pct: float = 100
 
         slippage_bps = int(SLIPPAGE_PERCENT * 100)
 
-        async with httpx.AsyncClient(timeout=10, transport=HTTP_TRANSPORT) as client:
+        async with httpx.AsyncClient(timeout=10, transport=HTTP_TRANSPORT, headers=jupiter_headers()) as client:
             quote_resp = await client.get(JUPITER_QUOTE_URL, params={
                 "inputMint":   address,
                 "outputMint":  SOL_MINT,

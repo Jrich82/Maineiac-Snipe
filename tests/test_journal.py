@@ -210,7 +210,9 @@ class TestScannerHook(JournalBase):
         rows = self.db.get_decisions(limit=10)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["decision"], "SKIP_BELOW_GATE")
-        self.assertEqual(rows[0]["score"], 30)  # every pump.fun token scores 30 today
+        # Fail-closed scorer: market cap (30 SOL, under the cap) is the only signal
+        # PumpPortal provides, so a pump.fun token scores 10 and cannot reach MIN_SCORE.
+        self.assertEqual(rows[0]["score"], 10)
         self.assertEqual(rows[0]["trader_public_key"], "Dev")
         self.assertNotIn("token", seen)
         # 2) Gate lowered → SNIPE, callback receives the decision_id

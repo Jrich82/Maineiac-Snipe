@@ -123,9 +123,8 @@ function TokenRow({ token, onSnipe, sniped }) {
           <span style={{ color: '#fff', fontWeight: 700, fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {token.symbol || token.name}
           </span>
-          {token.lp_locked && <span style={S.tag(C.green)}>LP🔒</span>}
+          {token.lp_locked === true && <span style={S.tag(C.green)}>LP🔒</span>}
           {token.source === 'maineiac-alpha' && <span style={S.tag(C.purple)}>ALPHA</span>}
-          {token.buy_tax === 0 && token.sell_tax === 0 && <span style={S.tag(C.blue)}>0% TAX</span>}
         </div>
         <div style={{ fontSize: 9, color: C.muted, fontFamily: "'IBM Plex Mono'" }}>
           {token.address ? `${token.address.slice(0,8)}...${token.address.slice(-4)}` : ''}
@@ -135,7 +134,9 @@ function TokenRow({ token, onSnipe, sniped }) {
       {/* MC */}
       <div style={{ textAlign: 'right' }}>
         <div style={{ fontSize: 11, fontWeight: 700, color: C.amber }}>
-          ${token.market_cap ? (token.market_cap >= 1000 ? `${(token.market_cap/1000).toFixed(1)}K` : token.market_cap.toFixed(0)) : '—'}
+          {token.market_cap_sol
+            ? `${Number(token.market_cap_sol).toFixed(1)} SOL`
+            : token.market_cap ? `$${token.market_cap >= 1000 ? `${(token.market_cap/1000).toFixed(1)}K` : token.market_cap.toFixed(0)}` : '—'}
         </div>
         <div style={{ fontSize: 8, color: C.muted }}>MC</div>
       </div>
@@ -575,7 +576,7 @@ export default function App() {
   const [wallets, setWallets]   = useState([])
   const [sniped, setSniped]     = useState({})
   const [connected, setConnected] = useState(true)
-  const [filter, setFilter]     = useState({ minScore: 0, lpOnly: false, noTax: false })
+  const [filter, setFilter]     = useState({ minScore: 0, lpOnly: false })
 
   const [analytics, setAnalytics] = useState(null)
   const [learning, setLearning] = useState(null)
@@ -654,8 +655,7 @@ export default function App() {
 
   const filteredTokens = tokens.filter(t => {
     if (filter.minScore && (t.score || 0) < filter.minScore) return false
-    if (filter.lpOnly && !t.lp_locked) return false
-    if (filter.noTax && (t.buy_tax > 0 || t.sell_tax > 0)) return false
+    if (filter.lpOnly && t.lp_locked !== true) return false
     return true
   })
 
@@ -790,8 +790,7 @@ export default function App() {
               }}>
                 <span style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1 }}>Filters:</span>
                 {[
-                  { label: '🔒 LP Locked', key: 'lpOnly' },
-                  { label: '0% Tax',       key: 'noTax' },
+                  { label: '🔒 LP flag', key: 'lpOnly' },
                 ].map(f => (
                   <button
                     key={f.key}

@@ -14,8 +14,14 @@ Setup:
   4. Copy the chat ID to TELEGRAM_CHAT_ID in your .env
 """
 
+import html
 import httpx
 from bot.config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+
+
+def _esc(v) -> str:
+    """Escape deployer-controlled text (token names, symbols, reasons) for parse_mode=HTML."""
+    return html.escape(str(v if v is not None else ""), quote=True)
 
 # Telegram Bot API base URL
 TELEGRAM_API = "https://api.telegram.org/bot{token}/sendMessage"
@@ -59,10 +65,10 @@ async def send_telegram(message: str) -> bool:
 
 async def notify_snipe(position: dict):
     """Alert when a new token is sniped (bought)."""
-    symbol = position.get("symbol", "???")
+    symbol = _esc(position.get("symbol", "???"))
     sol = position.get("amount_sol", 0)
     score = position.get("score", 0)
-    address = position.get("address", "")
+    address = _esc(position.get("address", ""))
 
     msg = (
         f"⚡ <b>SNIPED: {symbol}</b>\n"
@@ -76,7 +82,7 @@ async def notify_snipe(position: dict):
 
 async def notify_sell(position: dict, reason: str):
     """Alert when a position is sold (TP, SL, or manual)."""
-    symbol = position.get("symbol", "???")
+    symbol = _esc(position.get("symbol", "???"))
     pnl_pct = position.get("pnl_pct", 0)
     pnl_sol = position.get("amount_sol", 0) * (pnl_pct / 100)
     won = pnl_pct > 0
@@ -95,16 +101,17 @@ async def notify_sell(position: dict, reason: str):
 
 async def notify_high_score_token(token: dict):
     """Alert when a very high-scoring token is spotted (score >= 85)."""
-    symbol = token.get("symbol", "???")
+    symbol = _esc(token.get("symbol", "???"))
     score = token.get("score", 0)
-    mc = token.get("market_cap", 0)
-    address = token.get("address", "")
-    reasons = token.get("score_reasons", [])
+    mc_sol = token.get("market_cap_sol")
+    mc = token.get("market_cap") or 0
+    address = _esc(token.get("address", ""))
+    reasons = [_esc(r) for r in (token.get("score_reasons") or [])]
 
     msg = (
         f"🔥 <b>HIGH SCORE TOKEN: {symbol}</b>\n"
         f"📊 Score: {score}/100\n"
-        f"💵 MC: ${mc:,.0f}\n"
+        + (f"💵 MC: {float(mc_sol):.1f} SOL\n" if mc_sol else f"💵 MC: ${mc:,.0f}\n") +
         f"📋 {', '.join(reasons[:4])}\n"
         f"📍 <code>{address}</code>\n"
         f"🔗 <a href='https://solscan.io/token/{address}'>Solscan</a>"

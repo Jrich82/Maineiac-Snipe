@@ -21,7 +21,7 @@ import base58 as b58
 from bot.config import (
     PRIVATE_KEY, BUY_AMOUNT_SOL,
     SLIPPAGE_PERCENT, SOL_MINT,
-    JUPITER_QUOTE_URL, JUPITER_SWAP_URL, DEVNET_MODE,
+    JUPITER_QUOTE_URL, JUPITER_SWAP_URL, jupiter_headers,
     is_paper_mode, is_live_trading,
 )
 from bot.filters import is_honeypot
@@ -87,6 +87,8 @@ def _position_from_token(token: dict, *, amount_sol: float, tokens_out, entry_pr
         "curve_pct": float(token.get("curve_pct") or 0),
         "wallet": token.get("wallet") or token.get("copy_wallet") or "",
         "copy_wallet": token.get("copy_wallet") or token.get("wallet") or "",
+        "bonding_curve": token.get("bonding_curve") or "",
+        "market_cap_sol": token.get("market_cap_sol"),
         "decision_id": decision_id,
     }
 
@@ -172,16 +174,6 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
         state.log("WARN", "Live trading blocked — set PAPER_MODE=false and CONFIRM_LIVE=YES")
         return _fail("blocked:live_gate")
 
-    if DEVNET_MODE:
-        state.log("SNIPE", f"[DEVNET] Would snipe {symbol} — {buy_sol} SOL (dry run)")
-        position = _position_from_token(token, amount_sol=buy_sol, tokens_out=1_000_000,
-                                        entry_price=buy_sol / 1_000_000, tx_sig="devnet_simulated",
-                                        paper=False, decision_id=decision_id)
-        state.add_position(position)
-        journal.record_result(decision_id, "opened:devnet_dry_run", True, mint=address)
-        await notify_snipe(position)
-        return position
-
     lamports = int(buy_sol * 1_000_000_000)
     slippage_bps = int(SLIPPAGE_PERCENT * 100)
     state.log("SNIPE", f"[LIVE] Attempting to snipe {symbol} — {buy_sol} SOL")
@@ -193,7 +185,7 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
         keypair = _load_keypair()
         wallet_address = str(keypair.pubkey())
 
-        async with httpx.AsyncClient(timeout=10, transport=HTTP_TRANSPORT) as client:
+        async with httpx.AsyncClient(timeout=10, transport=HTTP_TRANSPORT, headers=jupiter_headers()) as client:
             quote_resp = await client.get(JUPITER_QUOTE_URL, params={
                 "inputMint":   SOL_MINT,
                 "outputMint":  address,
@@ -273,6 +265,14 @@ async def execute_snipe(token: dict, amount_sol: float = None) -> dict | None:
         await notify_snipe(position)
         return position
 
+    except httpx.HTTPStatusError as e:
+        if pending_written and address in state._positions and state._positions[address].get("status") == "pending":
+            state.remove_position(address)
+        if e.response is not None and e.response.status_code == 429:
+            state.log("WARN", f"{symbol} — Jupiter rate limit (429). Keyless tier is 0.5 req/s; set JUPITER_API_KEY.")
+            return _fail("failed:jupiter_429")
+        state.log("WARN", f"{symbol} — Jupiter HTTP error during snipe: {e}")
+        return _fail(f"failed:http:{e}")
     except httpx.HTTPError as e:
         if pending_written and address in state._positions and state._positions[address].get("status") == "pending":
             state.remove_position(address)
