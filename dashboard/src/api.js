@@ -40,9 +40,24 @@ async function del(path) {
   }
 }
 
+// /health answers 503 when a loop has stalled. That is a real answer, not a
+// failure: get() would swallow it and return null, so the dashboard would show
+// "unknown" at exactly the moment the bot is broken. Read the body either way.
+async function getHealth() {
+  try {
+    const res = await fetch(BASE + '/health')
+    return await res.json()
+  } catch (e) {
+    console.warn('API GET /health failed:', e.message)
+    return null
+  }
+}
+
 export const api = {
   // ── Core data (polled every 3s) ─────────────────────────
   getStatus:       () => get('/status'),
+  getHealth,
+  getJournalSummary: (hours = 24) => get(`/journal/summary?hours=${hours}`),
   getTokens:       () => get('/tokens'),
   getPositions:    () => get('/positions'),
   getLogs:         () => get('/logs'),

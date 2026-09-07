@@ -67,10 +67,41 @@ function scoreColor(s) {
 // ─── HELPER: Format time ago ─────────────────────────────
 function timeAgo(iso) {
   if (!iso) return ''
-  const secs = Math.floor((Date.now() - new Date(iso)) / 1000)
+  // The bot's timestamps are naive UTC by convention (datetime.utcnow().isoformat(),
+  // no trailing Z) and the rest of the backend parses them that way. JavaScript
+  // reads a naive ISO string as LOCAL time, so every token looked hours into the
+  // future and rendered as "-14595s ago". Mark it as UTC before parsing.
+  const hasTz = /(Z|[+-]\d{2}:?\d{2})$/.test(iso)
+  const t = new Date(hasTz ? iso : iso + 'Z').getTime()
+  if (!Number.isFinite(t)) return ''
+  const secs = Math.floor((Date.now() - t) / 1000)
+  if (secs < 0) return 'just now'
+  if (secs > 86400 * 3) return ''
   if (secs < 60) return `${secs}s ago`
   if (secs < 3600) return `${Math.floor(secs/60)}m ago`
   return `${Math.floor(secs/3600)}h ago`
+}
+
+// ─── HELPER: Read the /health snapshot into something renderable ───
+// The header used to show "BOT ACTIVE" from status.active, which is the pause
+// toggle, not liveness — it stayed green through a 32-hour stall that recorded
+// nothing. This reads the real verdict instead.
+function healthView(health, connected) {
+  if (!connected) return { color: C.muted, label: 'NO API', detail: 'the bot is not running' }
+  if (!health)    return { color: C.muted, label: 'NO HEALTH', detail: 'older bot build — restart to get /health' }
+  if (health.status === 'stale') {
+    const names = (health.stale || []).join(', ') || 'a loop'
+    const worst = (health.stale || []).map(n => health.loops?.[n]).filter(Boolean)[0]
+    const age = worst?.age_seconds
+    return {
+      color: C.red,
+      label: `STALLED: ${names.toUpperCase()}`,
+      detail: age ? `no heartbeat for ${Math.floor(age/60)}m ${Math.floor(age%60)}s — this run is not collecting`
+                  : 'this run is not collecting',
+    }
+  }
+  if (health.status === 'starting') return { color: C.amber, label: 'STARTING', detail: 'loops have not completed a first pass' }
+  return { color: C.green, label: 'COLLECTING', detail: 'scanner, trader and journal all beating' }
 }
 
 // ─── LIVE DOT ─────────────────────────────────────────────
@@ -123,7 +154,6 @@ function TokenRow({ token, onSnipe, sniped }) {
           <span style={{ color: '#fff', fontWeight: 700, fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {token.symbol || token.name}
           </span>
-          {token.lp_locked === true && <span style={S.tag(C.green)}>LP🔒</span>}
           {token.source === 'maineiac-alpha' && <span style={S.tag(C.purple)}>ALPHA</span>}
         </div>
         <div style={{ fontSize: 9, color: C.muted, fontFamily: "'IBM Plex Mono'" }}>
@@ -576,19 +606,23 @@ export default function App() {
   const [wallets, setWallets]   = useState([])
   const [sniped, setSniped]     = useState({})
   const [connected, setConnected] = useState(true)
-  const [filter, setFilter]     = useState({ minScore: 0, lpOnly: false })
+  const [filter, setFilter]     = useState({ minScore: 0 })
 
   const [analytics, setAnalytics] = useState(null)
+  const [health, setHealth]     = useState(null)
+  const [journal, setJournal]   = useState(null)
   const [learning, setLearning] = useState(null)
 
   // ── Poll the API every 3 seconds (auto-refresh) ──────────
   const fetchAll = useCallback(async () => {
-    const [s, t, p, l, w, a, learn] = await Promise.all([
+    const [s, t, p, l, w, a, learn, h, j] = await Promise.all([
       api.getStatus(), api.getTokens(), api.getPositions(),
       api.getLogs(),   api.getWallets(), api.getAnalytics(),
-      api.getLearning(),
+      api.getLearning(), api.getHealth(), api.getJournalSummary(24),
     ])
     setConnected(s !== null)
+    setHealth(h)
+    if (j) setJournal(j)
     if (s) setStatus(s)
     if (t) setTokens(t)
     if (p) setPositions(p)
@@ -655,11 +689,14 @@ export default function App() {
 
   const filteredTokens = tokens.filter(t => {
     if (filter.minScore && (t.score || 0) < filter.minScore) return false
-    if (filter.lpOnly && t.lp_locked !== true) return false
     return true
   })
 
   const isActive = status?.active ?? false
+  const hv = healthView(health, connected)
+  const journalCount = journal?.decisions
+    ? Object.values(journal.decisions).reduce((a, b) => a + b, 0)
+    : null
   const isPaper = status?.paper_mode ?? true
   const paperBal = status?.paper_sol_balance
   const paperPnl = status?.paper_pnl_sol
@@ -683,7 +720,7 @@ export default function App() {
       {/* Header */}
       <header style={S.header}>
         <div style={S.logo}>
-          <LiveDot size={8} color={isActive ? C.green : C.amber} />
+          <LiveDot size={8} color={hv.color} />
           MAINEIAC
           <span style={{ color: C.green }}>SNIPE</span>
         </div>
@@ -693,8 +730,13 @@ export default function App() {
           {[
             { label: 'P&L TODAY', val: status ? `${status.total_pnl_sol >= 0 ? '+' : ''}${status.total_pnl_sol.toFixed(3)} SOL` : '—', color: status?.total_pnl_sol >= 0 ? C.green : C.red },
             { label: 'TRADES', val: status?.trades_today ?? '—' },
-            { label: 'WIN RATE', val: status ? `${winRate}%` : '—', color: winRate >= 50 ? C.green : C.red },
-            { label: 'TOKENS SEEN', val: tokens.length },
+            // 0% with no trades read as "you are losing"; it means "no data yet".
+            { label: 'WIN RATE', val: (status && status.trades_today > 0) ? `${winRate}%` : '—',
+              color: (status && status.trades_today > 0) ? (winRate >= 50 ? C.green : C.red) : C.muted },
+            // Was tokens.length — a deque(maxlen=50) that pins at 50 forever and
+            // looked like a quota. This is the journal count, which is the number
+            // the paper run is actually judged on.
+            { label: 'JOURNAL 24H', val: journalCount == null ? '—' : journalCount },
           ].map((s, i) => (
             <div key={i} style={{ textAlign: 'right' }}>
               <div style={{ fontSize: 8, color: C.muted, textTransform: 'uppercase', letterSpacing: 1 }}>{s.label}</div>
@@ -705,6 +747,18 @@ export default function App() {
 
         {/* Controls */}
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          {/* Loop liveness from GET /health. Not status.active — that is the
+              pause toggle and it reads green through a total stall. */}
+          <span
+            title={hv.detail}
+            style={{
+              ...S.tag(hv.color), fontSize: 10, padding: '4px 10px', letterSpacing: 1,
+              display: 'flex', alignItems: 'center', gap: 6,
+            }}
+          >
+            <LiveDot size={6} color={hv.color} />
+            {hv.label}
+          </span>
           <span style={{
             ...S.tag(isPaper ? C.cyan : C.red),
             fontSize: 10, padding: '4px 10px', letterSpacing: 1,
@@ -729,10 +783,27 @@ export default function App() {
             style={S.btn(isActive ? 'green' : 'amber')}
             onClick={handleToggleBot}
           >
-            {isActive ? '● BOT ACTIVE' : '⏸ BOT PAUSED'}
+            {isActive ? '● AUTO-ENTRY ON' : '⏸ AUTO-ENTRY PAUSED'}
           </button>
         </div>
       </header>
+
+      {/* A stall is silent by construction: the loops cannot crash, so nothing
+          else on this screen changes when the run stops collecting. */}
+      {health?.status === 'stale' && (
+        <div style={{
+          padding: '8px 20px', background: 'rgba(255,61,90,0.12)',
+          borderBottom: `1px solid ${C.red}`, color: C.red,
+          fontSize: 11, fontWeight: 700, letterSpacing: 0.5, flexShrink: 0,
+          display: 'flex', alignItems: 'center', gap: 10,
+        }}>
+          <LiveDot size={7} color={C.red} />
+          <span>{hv.label} — {hv.detail}.</span>
+          <span style={{ color: C.muted, fontWeight: 400, textTransform: 'none' }}>
+            Restart the bot. If it recurs, check `maineiac doctor`.
+          </span>
+        </div>
+      )}
 
       {/* Stat bar */}
       <div style={{
@@ -742,7 +813,15 @@ export default function App() {
         <StatCard label="Open Positions" value={positions.length} sub={positions.length > 0 ? `${positions.length} active` : 'none'} color={positions.length > 0 ? C.amber : C.muted} />
         <StatCard label="Wins Today" value={status?.wins ?? 0} color={C.green} />
         <StatCard label="Losses Today" value={status?.losses ?? 0} color={C.red} />
-        <StatCard label="Watching Wallets" value={wallets.length} color={C.blue} />
+        <StatCard
+          label="Watching Wallets"
+          value={status?.copy_trading_enabled === true ? wallets.length
+               : status?.copy_trading_enabled === false ? 'OFF' : '—'}
+          sub={status?.copy_trading_enabled === true ? 'copy trading on (non-functional)'
+             : status?.copy_trading_enabled === false ? 'copy trading is non-functional'
+             : 'unknown — restart the bot'}
+          color={status?.copy_trading_enabled === true ? C.amber : C.muted}
+        />
         <StatCard
           label="Alpha"
           value={status?.alpha?.enabled ? (status.alpha.last_candidates ?? 0) : 'OFF'}
@@ -788,23 +867,21 @@ export default function App() {
                 padding: '8px 14px', borderBottom: '1px solid #1a2a3a',
                 background: '#0f1825', flexShrink: 0,
               }}>
-                <span style={{ fontSize: 9, color: C.muted, textTransform: 'uppercase', letterSpacing: 1 }}>Filters:</span>
-                {[
-                  { label: '🔒 LP flag', key: 'lpOnly' },
-                ].map(f => (
-                  <button
-                    key={f.key}
-                    onClick={() => setFilter(p => ({ ...p, [f.key]: !p[f.key] }))}
-                    style={{
-                      ...S.btn(filter[f.key] ? 'green' : 'default'),
-                      fontSize: 9, padding: '3px 8px',
-                    }}
-                  >
-                    {f.label}
-                  </button>
-                ))}
+                {/* The "LP flag" filter was removed: pump.fun bonding-curve tokens
+                    have no LP to lock, the feed never sends lp_locked, and the
+                    filter therefore always emptied the list. */}
+                {/* Three states, not two. An absent field means an older bot
+                    build, and guessing "on" would assert something untrue —
+                    the exact habit this pass exists to remove. */}
+                <span style={{ fontSize: 9, color: C.muted }}>
+                  {status?.auto_snipe === false
+                    ? 'Auto-entry off — recording only, nothing is bought'
+                    : status?.auto_snipe === true
+                      ? `Auto-entry on at MIN_SCORE ${status.min_score} — pump.fun tokens score at most 10, so the scanner will not fire`
+                      : 'Entry status unavailable — restart the bot to pick up this build'}
+                </span>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 'auto' }}>
-                  <span style={{ fontSize: 9, color: C.muted }}>MIN SCORE</span>
+                  <span style={{ fontSize: 9, color: C.muted }} title="Filters this list only. The bot's own threshold is MIN_SCORE in .env.">HIDE BELOW</span>
                   <input
                     type="range" min={0} max={100} value={filter.minScore}
                     onChange={e => setFilter(p => ({ ...p, minScore: +e.target.value }))}
@@ -979,7 +1056,20 @@ export default function App() {
         {tab === 'copy' && (
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
             <div style={{ ...S.panelHeader, borderBottom: '1px solid #1a2a3a' }}>
-              <div style={S.panelTitle}>Copy Trading — Watch wallets and mirror their buys</div>
+              <div style={S.panelTitle}>Copy Trading — bookkeeping only</div>
+            </div>
+            {/* The copier reads accountKeys from a logsNotification that does not
+                carry it, so it cannot fire. Saying "mirror their buys" invited
+                someone to rely on a feature that does nothing. */}
+            <div style={{
+              padding: '10px 14px', background: 'rgba(255,170,0,0.08)',
+              borderBottom: `1px solid ${C.amber}`, color: C.amber, fontSize: 11, lineHeight: 1.5,
+            }}>
+              <strong>Non-functional and disabled.</strong>{' '}
+              <span style={{ color: C.text, fontWeight: 400 }}>
+                The copier parses a field the RPC does not send, so it never fires. Wallets added here
+                are stored for reference only — no trade will ever be copied. See README “Status”.
+              </span>
             </div>
             <CopyPanel
               wallets={wallets}
