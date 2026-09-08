@@ -450,9 +450,102 @@ def summarize(since_hours: float | None = None) -> dict[str, Any]:
         "decisions": db.count_decisions_by("decision", since=since),
         "block_reasons": db.count_decisions_by("block_reason", since=since),
         "sources": db.count_decisions_by("source", since=since),
+        # The feed is not one launchpad. bonk launches arrive with no
+        # bonding_curve key, so nothing ever prices them; counting them beside
+        # pump.fun overstates how much of this window is actually measurable.
+        "by_pool": db.get_decision_counts_by_pool(since=since),
         "note": "ratio = curve price at checkpoint / curve price at the newToken message. "
                 "2.35x and 0.824x are what the default TP/SL need after the 15% slippage haircut.",
     }
+
+
+# Fields worth splitting outcomes by. Short names for the CLI; the value is the
+# decisions column. market_cap_sol and initial_buy correlate at about 0.89 on
+# real data, so they are near-duplicates rather than two independent signals.
+BREAKDOWN_FIELDS = {
+    "dev_buy": "dev_buy_pct_of_curve",
+    "market_cap": "market_cap_sol",
+    "initial_buy": "initial_buy",
+    "v_sol": "v_sol",
+    "curve_pct": "curve_pct_est",
+}
+
+
+def _quantile(sorted_vals: list[float], q: float) -> float:
+    if not sorted_vals:
+        return float("nan")
+    i = min(len(sorted_vals) - 1, max(0, int(round(q * (len(sorted_vals) - 1)))))
+    return sorted_vals[i]
+
+
+def breakdown(field: str, *, checkpoint_s: int = 3600, buckets: int = 5,
+              since_hours: float | None = None, pool: str = "pump") -> dict[str, Any]:
+    """
+    Split outcomes by an entry feature: does knowing this before the buy tell
+    you anything about what happens after it?
+
+    Equal-count buckets (not equal-width) so a skewed feature still yields
+    comparable groups. Reported per bucket: the feature's range, the median
+    outcome, and the two rates the default exit rule actually turns on.
+    A feature with lift moves those numbers monotonically across buckets;
+    a feature without lift returns the base rate five times.
+    """
+    col = BREAKDOWN_FIELDS.get(field, field)
+    if col not in db.OUTCOME_FEATURE_COLUMNS:
+        raise ValueError(f"unknown field {field!r}; try one of: {', '.join(BREAKDOWN_FIELDS)}")
+    since = _iso(_utcnow() - timedelta(hours=since_hours)) if since_hours else None
+    rows = db.get_outcome_features(checkpoint_s=checkpoint_s, since=since, pool=pool)
+
+    pairs = [(r[col], r["ratio"]) for r in rows
+             if isinstance(r.get(col), (int, float)) and r.get("ratio") is not None]
+    pairs.sort(key=lambda t: t[0])
+
+    out_buckets = []
+    if pairs:
+        size = max(1, len(pairs) // buckets)
+        for i in range(buckets):
+            chunk = pairs[i * size:] if i == buckets - 1 else pairs[i * size:(i + 1) * size]
+            if not chunk:
+                continue
+            outcomes = sorted(o for _, o in chunk)
+            n = len(outcomes)
+            out_buckets.append({
+                "bucket": i + 1,
+                "range": [round(chunk[0][0], 6), round(chunk[-1][0], 6)],
+                "n": n,
+                "ratio_median": round(_quantile(outcomes, 0.5), 6),
+                "ratio_p10": round(_quantile(outcomes, 0.10), 6),
+                "pct_ge_2_35x": round(100 * sum(1 for o in outcomes if o >= 2.35) / n, 1),
+                "pct_le_0_824x": round(100 * sum(1 for o in outcomes if o <= 0.824) / n, 1),
+            })
+
+    all_out = sorted(o for _, o in pairs)
+    return {
+        "field": field, "column": col, "checkpoint_s": checkpoint_s, "pool": pool,
+        "n": len(pairs), "n_rows_available": len(rows),
+        "baseline": {
+            "ratio_median": round(_quantile(all_out, 0.5), 6) if all_out else None,
+            "pct_ge_2_35x": round(100 * sum(1 for o in all_out if o >= 2.35) / len(all_out), 1) if all_out else None,
+            "pct_le_0_824x": round(100 * sum(1 for o in all_out if o <= 0.824) / len(all_out), 1) if all_out else None,
+        },
+        "buckets": out_buckets,
+        "note": "Equal-count buckets. Compare each bucket against baseline: a feature with "
+                "lift moves the numbers monotonically, one without repeats the base rate.",
+    }
+
+
+def _print_breakdown(b: dict[str, Any]) -> None:
+    base = b["baseline"]
+    print(f"{b['field']}  ({b['column']})   pool={b['pool']}  at +{b['checkpoint_s']}s   n={b['n']}")
+    print(f"  baseline: median {base['ratio_median']}  >=2.35x {base['pct_ge_2_35x']}%  "
+          f"<=0.824x {base['pct_le_0_824x']}%")
+    print()
+    print("  %-24s %7s %9s %9s %10s" % ("range", "n", "median", ">=2.35x", "<=0.824x"))
+    for row in b["buckets"]:
+        lo, hi = row["range"]
+        print("  %-24s %7d %9.3f %8.1f%% %9.1f%%" % (
+            f"{lo:.4g} - {hi:.4g}", row["n"], row["ratio_median"],
+            row["pct_ge_2_35x"], row["pct_le_0_824x"]))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -460,7 +553,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--summary", action="store_true", help="print the path distribution summary")
     ap.add_argument("--hours", type=float, default=None, help="restrict to the last N hours")
     ap.add_argument("--export", metavar="CSV", help="write the (decision, checkpoint, price) matrix to CSV")
+    ap.add_argument("--by", metavar="FIELD",
+                    help="split outcomes by an entry feature: " + ", ".join(BREAKDOWN_FIELDS))
+    ap.add_argument("--at", type=int, default=3600, metavar="SECONDS",
+                    help="checkpoint to measure the outcome at (default 3600)")
+    ap.add_argument("--buckets", type=int, default=5, help="how many equal-count buckets (default 5)")
+    ap.add_argument("--pool", default="pump", help="launchpad to include (default pump; '' for all)")
+    ap.add_argument("--json", action="store_true", help="print --by output as JSON")
     args = ap.parse_args(argv)
+    if args.by:
+        b = breakdown(args.by, checkpoint_s=args.at, buckets=args.buckets,
+                      since_hours=args.hours, pool=args.pool)
+        if args.json:
+            print(json.dumps(b, indent=2))
+        else:
+            _print_breakdown(b)
+        return 0
     if args.export:
         import csv
         rows = db.get_path_matrix(since=_iso(_utcnow() - timedelta(hours=args.hours)) if args.hours else None,

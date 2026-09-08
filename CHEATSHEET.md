@@ -32,6 +32,7 @@ You do **not** need a private key, a Helius URL, or Telegram to run in paper mod
 | Preflight before starting | `maineiac doctor` |
 | Base rate from the journal | `maineiac summary` (or `maineiac summary -- --hours 24`) |
 | Which exit rule would have worked? | `maineiac sweep` (or `maineiac sweep -- --size 0.5 --hours 72`) |
+| Does an entry feature predict anything? | `maineiac summary -- --by dev_buy` (also `market_cap`, `initial_buy`, `v_sol`, `curve_pct`) |
 | Check the curve decoder against the chain (day one) | `maineiac verify` |
 | Where is my API token? | `maineiac token` (`--show` prints it) |
 | Run the tests | `maineiac test` |
@@ -62,6 +63,8 @@ Dashboard: http://localhost:5173. API: http://127.0.0.1:8000 (`/status`, `/healt
 | **Reconciler** | Runs every trader tick and at startup. Finishes anything left `sent` / `closing_sent` by asking the chain what happened. |
 | **Heartbeat / stale** | Each loop records a beat per pass. `GET /health` reports the age against a budget (scanner 300s, trader 60s, journal 60s) and answers 503 once one is past it. A scanner *reconnect* is not a beat: a socket that opens and then goes quiet is the failure being looked for. |
 | **Watchdog** | Checks `/health` every 30s and alerts on edges only — once when a loop goes stale, once when it recovers. Telegram if configured, CRITICAL in the log either way. An alert channel that floods is one you mute. |
+| **Breakdown** | `--by <field>` splits journaled outcomes into equal-count buckets of an entry feature. A feature with lift moves the median and the two exit rates monotonically across buckets; one without repeats the base rate five times. |
+| **Pool** | Which launchpad a launch came from. The feed carries `pump` and `bonk`; only `pump` sends a bonding-curve key, so bonk launches are recorded but never priced and are excluded from outcome analysis. |
 | **Sweep** | Replays journaled paths with curve-math fills under a grid of exit rules. Ranked by median then p10, never mean. |
 
 ## 5. FAQ
