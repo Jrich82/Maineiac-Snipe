@@ -36,6 +36,7 @@ You do **not** need a private key, a Helius URL, or Telegram to run in paper mod
 | Where is my API token? | `maineiac token` (`--show` prints it) |
 | Run the tests | `maineiac test` |
 | Remove synthetic sim trades | `maineiac wipe-sim` |
+| Keep it running across reboots | `powershell -ExecutionPolicy Bypass -File scripts\install_task.ps1` (once) |
 
 Dashboard: http://localhost:5173. API: http://127.0.0.1:8000 (`/status`, `/health`, `/limits`, `/risk`, `/decisions`, `/journal/summary`).
 
@@ -60,6 +61,7 @@ Dashboard: http://localhost:5173. API: http://127.0.0.1:8000 (`/status`, `/healt
 | **STRANDED** | An open position with no price for `NO_PRICE_STRANDED_MINUTES`. Kept, flagged, Telegram-alerted. Usually a rug with no route. |
 | **Reconciler** | Runs every trader tick and at startup. Finishes anything left `sent` / `closing_sent` by asking the chain what happened. |
 | **Heartbeat / stale** | Each loop records a beat per pass. `GET /health` reports the age against a budget (scanner 300s, trader 60s, journal 60s) and answers 503 once one is past it. A scanner *reconnect* is not a beat: a socket that opens and then goes quiet is the failure being looked for. |
+| **Watchdog** | Checks `/health` every 30s and alerts on edges only — once when a loop goes stale, once when it recovers. Telegram if configured, CRITICAL in the log either way. An alert channel that floods is one you mute. |
 | **Sweep** | Replays journaled paths with curve-math fills under a grid of exit rules. Ranked by median then p10, never mean. |
 
 ## 5. FAQ
@@ -69,6 +71,9 @@ By design, for now. PumpPortal's feed gives exactly one scorable signal (market 
 
 **How do I know the paper run is actually still collecting?**
 `maineiac status` — the **Health** line. `OK` means the scanner, trader, and journal loops all beat inside their budgets. `STALE` names the loop that stopped and how long ago. This matters because the loops are written so they cannot crash: if PumpPortal stops delivering on an open socket, or the RPC starts failing, the bot keeps running and quietly records nothing. For an unattended run, point any uptime monitor at `GET /health` — it returns 503 when stale.
+
+**How do I keep it running for a month?**
+Run `scripts\install_task.ps1` once. It registers a per-user scheduled task that starts `maineiac api` at logon and restarts it if it exits, so a reboot or a Windows update does not silently end the run. Output goes to `<data dir>\bot.log`. No dashboard and no browser — open those yourself with `maineiac dashboard`. Remove it with the same script and `-Uninstall`.
 
 **Is the bot broken because nothing is being bought?**
 No. In the recommended plan (`AUTO_SNIPE=false`) it should buy nothing. Check `maineiac status`: the "Journal 24h" line should show candidates accumulating. If it shows zero after ten minutes, see Troubleshooting.
@@ -125,6 +130,7 @@ You're on the keyless tier (0.5 requests/second). Get a free key at portal.jup.a
 | A position shows `sent` or `closing_sent` for a long time | Confirmation timed out; reconciler waiting on the chain | Normal for a minute. After `RECONCILE_GIVE_UP_MINUTES` it resolves either way. Check the signature on Solscan |
 | `STRANDED` alert | No price for 30 min: usually a rug with no route | Nothing to sell into. Check the mint on Solscan. Position is kept for the record |
 | `CRITICAL ... differ by >1000x; refusing to act` | Entry and first price are in different units or the fill was fabricated | Do not trade it; report it. The guard exists because of the original units bug |
+| `[WARN] data dir sync` | OneDrive/Dropbox is syncing your live database | Set `DATA_DIR` to a local path and restart. Syncing an open SQLite file risks conflict copies and corruption |
 | `maineiac verify` prints `SUSPICIOUS_LAYOUT` or `ACCOUNT_NOT_FOUND` | Decoder offsets wrong, non-pump mint, or RPC lag | Try another recent pump.fun mint; if it persists the decoder needs fixing before trusting curve prices |
 | `ModuleNotFoundError: bot` | Running from the wrong directory | `cd` to the repo root |
 | `python -m bot.sweep` says no usable paths | Journal hasn't collected checkpoints yet | Run in paper mode for a while; `maineiac status` shows the 24h count |

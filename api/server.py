@@ -94,6 +94,8 @@ async def lifespan(app: FastAPI):
 
     from bot.journal import run_path_logger
     tasks.append(asyncio.create_task(run_path_logger(), name="journal"))
+
+    tasks.append(asyncio.create_task(run_health_watchdog(), name="watchdog"))
     app.state.tasks = tasks
 
     from bot.limits import get_state as _limits_state
@@ -109,6 +111,39 @@ async def lifespan(app: FastAPI):
     await notify_bot_stopped()
     state.log("INFO", "Server shutting down.")
 
+
+
+HEALTH_WATCHDOG_SECONDS = 30  # how often to check for a stall edge
+
+
+async def run_health_watchdog():
+    """
+    Turn a stall into a message. /health only answers when asked, and nobody
+    watches a terminal for four weeks; without this the run can die on a
+    Tuesday and you find out when you go looking for the data.
+
+    Alerts on edges only — once when a loop goes stale, once when it recovers.
+    Never raises: a broken watchdog must not take the bot down with it.
+    """
+    from bot import health as _health
+    from bot.notifications import send_telegram, telegram_configured
+    if telegram_configured():
+        state.log("INFO", f"Health watchdog started — Telegram alert on stall, checked every {HEALTH_WATCHDOG_SECONDS}s")
+    else:
+        state.log("INFO", "Health watchdog started — stalls logged CRITICAL (set TELEGRAM_* for alerts)")
+    while True:
+        try:
+            alert = _health.watchdog_step()
+            if alert:
+                level = "CRITICAL" if alert["kind"] == "stalled" else "INFO"
+                state.log(level, f"Health watchdog: {alert['text'].splitlines()[0]}")
+                if telegram_configured():
+                    icon = "🛑" if alert["kind"] == "stalled" else "✅"
+                    header = f"{icon} <b>Maineiac Snipe</b>"
+                    await send_telegram(header + "\n" + alert["text"])
+        except Exception as e:
+            state.log("WARN", f"Health watchdog error: {e}")
+        await asyncio.sleep(HEALTH_WATCHDOG_SECONDS)
 
 
 LEARNING_REFRESH_SECONDS = 300  # periodic weight refresh (also runs on each closed trade)

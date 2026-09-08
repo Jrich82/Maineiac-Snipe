@@ -194,7 +194,8 @@ def doctor_checks(*, network: bool = True) -> list[dict]:
             out.append(_check("PASS", "dashboard", "dependencies installed"))
 
     # API token
-    token_file = ROOT / "data" / "api_token"
+    from bot.database import DB_DIR as _dd
+    token_file = _dd / "api_token"
     if cfg.API_TOKEN:
         out.append(_check("PASS", "api token", "from .env (API_TOKEN)"))
     elif token_file.exists():
@@ -202,12 +203,26 @@ def doctor_checks(*, network: bool = True) -> list[dict]:
     else:
         out.append(_check("INFO", "api token", "none yet — generated on first start; then restart the dashboard once"))
 
-    # Data dir writable
+    # Data dir: where it is, whether something is syncing it, whether it works.
+    from bot.database import DB_DIR as _data_dir
+
+    # Checked before the write probe, and outside its try: a path that is being
+    # synced is worth saying so about even when it is unwritable, and a probe
+    # failure must not swallow the more important warning. A live SQLite file
+    # inside a syncing folder gets conflict copies at best and corruption at
+    # worst — cheap to check now, expensive to discover in week three.
+    _sync = next((n for n in ("OneDrive", "Dropbox", "Google Drive", "iCloudDrive")
+                  if n.lower() in str(_data_dir).lower()), None)
+    if _sync:
+        out.append(_check("WARN", "data dir sync",
+                          f"{_sync} is syncing your database — set DATA_DIR to a local path "
+                          f"(e.g. DATA_DIR={Path.home() / '.maineiac' / 'data'})"))
+
     try:
-        (ROOT / "data").mkdir(exist_ok=True)
-        probe = ROOT / "data" / ".write_test"
+        _data_dir.mkdir(parents=True, exist_ok=True)
+        probe = _data_dir / ".write_test"
         probe.write_text("ok"); probe.unlink()
-        out.append(_check("PASS", "data dir", str(ROOT / "data")))
+        out.append(_check("PASS", "data dir", str(_data_dir)))
     except Exception as e:
         out.append(_check("FAIL", "data dir", f"not writable: {e}"))
 
@@ -386,7 +401,8 @@ def cmd_status(args) -> int:
 
 def cmd_token(args) -> int:
     from bot import config as cfg
-    token_file = ROOT / "data" / "api_token"
+    from bot.database import DB_DIR as _dd
+    token_file = _dd / "api_token"
     if cfg.API_TOKEN:
         src, val = ".env (API_TOKEN)", cfg.API_TOKEN
     elif token_file.exists():
