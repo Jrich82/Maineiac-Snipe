@@ -36,6 +36,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from bot.console import ensure_utf8_stdout
+ensure_utf8_stdout()  # before anything can print an emoji into a redirected stream
+
 from bot import state
 from bot import health
 from bot.scanner import run_scanner

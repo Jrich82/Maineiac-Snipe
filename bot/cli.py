@@ -40,6 +40,11 @@ DASH_PORT = 5173
 IS_WIN = os.name == "nt"
 
 
+from bot.console import ensure_utf8_stdout
+
+ensure_utf8_stdout()
+
+
 def _print(line: str = "") -> None:
     print(line, flush=True)
 

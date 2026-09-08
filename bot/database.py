@@ -10,6 +10,8 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 # Where everything the bot writes lives: the database, the API token, and the
 # journal's events.jsonl. Defaults to a 'data' folder next to the bot.
 #
@@ -17,6 +19,14 @@ from pathlib import Path
 # Dropbox, or Google Drive: those sync a live SQLite file while it is being
 # written, which produces conflict copies at best and a corrupt database at
 # worst. A journal is only worth collecting if it survives the collecting.
+# load_dotenv() here, not just in bot.config: state.py imports bot.database
+# before bot.config, so at this point .env has not been read yet and a DATA_DIR
+# set there would be invisible. It would silently keep writing to the default
+# location — which is the OneDrive folder this setting exists to escape. Calling
+# it twice is harmless, and bot.config does not import this module, so there is
+# no cycle.
+load_dotenv()
+
 _env_data_dir = os.getenv("DATA_DIR", "").strip()
 DB_DIR = Path(_env_data_dir).expanduser() if _env_data_dir else (Path(__file__).parent.parent / "data")
 DB_PATH = DB_DIR / "maineiac.db"
