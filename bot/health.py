@@ -147,9 +147,56 @@ def snapshot() -> dict[str, Any]:
     }
 
 
+# ── Watchdog ────────────────────────────────────────────────────────────────
+# /health is passive: it answers when asked. Nobody watches a terminal for four
+# weeks, so an unattended run needs the stall to come to you. This tracks the
+# ok→stale edge and reports it exactly once per episode, plus once on recovery.
+
+_watch = {"alerted": False, "since": None}
+
+
+def watchdog_step() -> dict | None:
+    """
+    Advance the watchdog one tick. Returns an alert to send, or None.
+
+    Only edges produce alerts: going stale, and recovering. A loop that stays
+    stale for a day sends one message, not one every tick — an alert channel
+    that floods is an alert channel you mute, and a muted channel is worse than
+    none because you believe you are covered.
+    """
+    snap = snapshot()
+    stale = snap["status"] == "stale"
+
+    if stale and not _watch["alerted"]:
+        _watch["alerted"] = True
+        _watch["since"] = snap["checked_at"]
+        names = ", ".join(snap["stale"]) or "a loop"
+        worst = next((snap["loops"][n] for n in snap["stale"]), None)
+        age = worst.get("age_seconds") if worst else None
+        detail = worst.get("detail") if worst else ""
+        lines = [f"STALLED: {names}"]
+        if age is not None:
+            lines.append(f"No heartbeat for {int(age // 60)}m {int(age % 60)}s.")
+        if detail:
+            lines.append(str(detail))
+        lines.append("This run is not collecting. Restart the bot; "
+                     "if it recurs, run maineiac doctor.")
+        return {"kind": "stalled", "loops": snap["stale"], "text": "\n".join(lines)}
+
+    if not stale and _watch["alerted"]:
+        _watch["alerted"] = False
+        since = _watch["since"]
+        _watch["since"] = None
+        return {"kind": "recovered", "loops": [],
+                "text": f"Recovered — all loops beating again (was stalled since {since})."}
+
+    return None
+
+
 def reset_for_tests() -> None:
     """Clear every recorded beat and restart the uptime clock."""
     global _STARTED_MONOTONIC, _STARTED_AT
     _beats.clear()
+    _watch.update({"alerted": False, "since": None})
     _STARTED_MONOTONIC = time.monotonic()
     _STARTED_AT = datetime.now(timezone.utc)

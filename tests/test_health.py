@@ -274,3 +274,125 @@ class TestDoctorRpcProbe(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWatchdog(unittest.TestCase):
+    """
+    /health only answers when asked. Nobody watches a terminal for four weeks,
+    so the stall has to come to you — once, not every tick.
+    """
+
+    def setUp(self):
+        health.reset_for_tests()
+        for name in health.expected_loops():
+            health.beat(name)
+
+    def test_no_alert_while_healthy(self):
+        self.assertIsNone(health.watchdog_step())
+
+    def test_alerts_once_when_a_loop_goes_stale(self):
+        _age_out("scanner", health.budget_for("scanner") + 120)
+        a = health.watchdog_step()
+        self.assertIsNotNone(a)
+        self.assertEqual(a["kind"], "stalled")
+        self.assertIn("scanner", a["loops"])
+        self.assertIn("STALLED", a["text"])
+
+    def test_does_not_repeat_while_still_stale(self):
+        """An alert channel that floods is one you mute, which is worse than none."""
+        _age_out("journal", health.budget_for("journal") + 60)
+        self.assertIsNotNone(health.watchdog_step())
+        for _ in range(5):
+            self.assertIsNone(health.watchdog_step())
+
+    def test_alerts_on_recovery(self):
+        _age_out("trader", health.budget_for("trader") + 60)
+        self.assertEqual(health.watchdog_step()["kind"], "stalled")
+        health.beat("trader")
+        a = health.watchdog_step()
+        self.assertEqual(a["kind"], "recovered")
+        self.assertIsNone(health.watchdog_step())
+
+    def test_re_arms_for_a_second_episode(self):
+        _age_out("scanner", health.budget_for("scanner") + 60)
+        self.assertEqual(health.watchdog_step()["kind"], "stalled")
+        health.beat("scanner")
+        self.assertEqual(health.watchdog_step()["kind"], "recovered")
+        _age_out("scanner", health.budget_for("scanner") + 60)
+        self.assertEqual(health.watchdog_step()["kind"], "stalled")
+
+    def test_alert_names_the_loop_and_the_age(self):
+        _age_out("journal", health.budget_for("journal") + 185)
+        text = health.watchdog_step()["text"]
+        self.assertIn("journal", text)
+        self.assertRegex(text, r"\d+m \d+s")
+        self.assertIn("not collecting", text)
+
+
+class TestDataDirOverride(unittest.TestCase):
+    """
+    A live SQLite file inside OneDrive/Dropbox gets conflict copies at best and
+    corruption at worst, and it would take the whole paper run with it.
+    """
+
+    def test_defaults_next_to_the_repo(self):
+        import importlib, bot.database
+        os.environ.pop("DATA_DIR", None)
+        db = importlib.reload(bot.database)
+        self.assertEqual(db.DB_DIR.name, "data")
+        self.assertEqual(db.DB_PATH.name, "maineiac.db")
+
+    def test_env_override_moves_db_token_and_journal(self):
+        import importlib, tempfile, bot.database, bot.config as cfg
+        # journal_dir() prefers an explicit JOURNAL_DIR over DB_DIR, which is
+        # correct, and another test in this suite sets one. Clear it so this
+        # test measures the DATA_DIR default rather than test ordering.
+        old_journal_dir = getattr(cfg, "JOURNAL_DIR", "")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "nested" / "data"
+            os.environ["DATA_DIR"] = str(target)
+            cfg.JOURNAL_DIR = ""
+            try:
+                db = importlib.reload(bot.database)
+                self.assertEqual(db.DB_DIR, target)
+                self.assertEqual(db.DB_PATH, target / "maineiac.db")
+                db.init_db()
+                self.assertTrue(db.DB_PATH.exists(), "nested DATA_DIR should be created")
+                import bot.journal as journal
+                importlib.reload(journal)
+                self.assertEqual(journal.journal_dir(), target / "journal")
+                from api.security import Path as _P  # token follows DB_DIR too
+                importlib.reload(importlib.import_module("api.security"))
+                self.assertEqual(importlib.import_module("api.security").TOKEN_FILE,
+                                 target / "api_token")
+            finally:
+                os.environ.pop("DATA_DIR", None)
+                cfg.JOURNAL_DIR = old_journal_dir
+                importlib.reload(bot.database)
+                importlib.reload(importlib.import_module("bot.journal"))
+                importlib.reload(importlib.import_module("api.security"))
+
+    def test_doctor_warns_when_the_data_dir_is_cloud_synced(self):
+        from bot import cli
+        import bot.database as db
+        old = db.DB_DIR
+        try:
+            db.DB_DIR = Path(r"C:\Users\x\OneDrive\Documents\GitHub\Maineiac-Snipe\data")
+            checks = cli.doctor_checks(network=False)
+            sync = [c for c in checks if c["check"] == "data dir sync"]
+            self.assertTrue(sync, "doctor should warn about a synced data dir")
+            self.assertEqual(sync[0]["level"], "WARN")
+            self.assertIn("OneDrive", sync[0]["detail"])
+        finally:
+            db.DB_DIR = old
+
+    def test_doctor_silent_when_data_dir_is_local(self):
+        from bot import cli
+        import bot.database as db
+        old = db.DB_DIR
+        try:
+            db.DB_DIR = Path(r"C:\Users\x\.maineiac\data")
+            checks = cli.doctor_checks(network=False)
+            self.assertFalse([c for c in checks if c["check"] == "data dir sync"])
+        finally:
+            db.DB_DIR = old

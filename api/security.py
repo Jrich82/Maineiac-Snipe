@@ -47,7 +47,7 @@ def resolve_api_token() -> tuple[str, str]:
     except FileNotFoundError:
         pass
     token = secrets.token_urlsafe(32)
-    TOKEN_FILE.parent.mkdir(exist_ok=True)
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
     TOKEN_FILE.write_text(token + "\n")
     try:
         os.chmod(TOKEN_FILE, 0o600)

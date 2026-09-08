@@ -5,12 +5,20 @@ Stores trades, positions, wallets, and paper-trading balances so everything
 survives bot restarts. Uses Python's built-in sqlite3 module.
 """
 
+import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-# Database file path — stored in a 'data' folder next to the bot
-DB_DIR = Path(__file__).parent.parent / "data"
+# Where everything the bot writes lives: the database, the API token, and the
+# journal's events.jsonl. Defaults to a 'data' folder next to the bot.
+#
+# Set DATA_DIR to move it. That matters when the repo sits inside OneDrive,
+# Dropbox, or Google Drive: those sync a live SQLite file while it is being
+# written, which produces conflict copies at best and a corrupt database at
+# worst. A journal is only worth collecting if it survives the collecting.
+_env_data_dir = os.getenv("DATA_DIR", "").strip()
+DB_DIR = Path(_env_data_dir).expanduser() if _env_data_dir else (Path(__file__).parent.parent / "data")
 DB_PATH = DB_DIR / "maineiac.db"
 
 
@@ -21,7 +29,7 @@ def _get_connection() -> sqlite3.Connection:
     """Get a database connection. Creates the DB and tables if needed."""
     if str(DB_PATH) not in _schema_ready:
         init_db()  # marks the path ready before opening its own connection
-    DB_DIR.mkdir(exist_ok=True)
+    DB_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row  # lets us access columns by name
     conn.execute("PRAGMA journal_mode=WAL")  # better concurrent access
