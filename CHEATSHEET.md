@@ -34,6 +34,7 @@ You do **not** need a private key, a Helius URL, or Telegram to run in paper mod
 | Which exit rule would have worked? | `maineiac sweep` (or `maineiac sweep -- --size 0.5 --hours 72`) |
 | Check the curve decoder against the chain (day one) | `maineiac verify` |
 | Where is my API token? | `maineiac token` (`--show` prints it) |
+| Set up Telegram alerts | `maineiac telegram` (after putting the @BotFather token in `.env`) |
 | Run the tests | `maineiac test` |
 | Remove synthetic sim trades | `maineiac wipe-sim` |
 | Keep it running across reboots | `powershell -ExecutionPolicy Bypass -File scripts\install_task.ps1` (once) |
@@ -100,7 +101,16 @@ Every POST/DELETE to the bot needs `Authorization: Bearer <token>` so a web page
 Only what closed trades tell them, and at current sample sizes that is mostly noise. Treat `/learning` as descriptive. Sim-replay rows are excluded unless `LEARNING_INCLUDE_SIM=true`.
 
 **Do I need Telegram?**
-No. If `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` are set you get buy/sell/stranded/digest alerts. Otherwise they are skipped silently.
+No, but for an unattended run it is the difference between being told a loop stalled and finding out when you next look. Without it a stall is still logged CRITICAL and shown by `maineiac status`; with it, the watchdog messages you once when a loop goes stale and once when it recovers, plus buy/sell/stranded/digest alerts.
+
+**How do I set up Telegram?**
+Two steps are yours because they need your Telegram account, and the rest is automated:
+1. Message **@BotFather**, send `/newbot`, follow the prompts, and paste the token it gives you into `.env` as `TELEGRAM_BOT_TOKEN=...`.
+2. Open your new bot in Telegram and send it any message (a plain "hi"). Telegram only reveals a chat id once the chat exists.
+3. Run `maineiac telegram`. It validates the token, finds your chat id, writes `TELEGRAM_CHAT_ID` to `.env`, and sends a test message.
+4. Restart the bot. The startup log should say `Health watchdog started - Telegram alert on stall`.
+
+The token is read from `.env` and never printed, so it does not end up in a terminal history or a screenshot.
 
 **Jupiter says 429.**
 You're on the keyless tier (0.5 requests/second). Get a free key at portal.jup.ag and set `JUPITER_API_KEY`. Tokens still on their bonding curve are priced from the curve account and don't hit Jupiter at all.

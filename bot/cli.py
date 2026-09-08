@@ -13,6 +13,7 @@ Commands
   sweep        Exit-rule sweep: python -m bot.sweep (accepts its flags)
   verify       Live check of the bonding-curve decoder (needs RPC access)
   token        Where the API token lives; --show prints it
+  telegram     Set up Telegram alerts: validates the token, finds your chat id, sends a test
   wipe-sim     Delete sim_replay rows from the journal/learner
   test         Run the offline test suite
   help         This text
@@ -432,6 +433,12 @@ def cmd_sweep(args) -> int:
     return main(args.rest)
 
 
+def cmd_telegram(args) -> int:
+    """Finish Telegram setup: validate the token, find the chat id, send a test."""
+    return subprocess.call([sys.executable, str(ROOT / "scripts" / "setup_telegram.py")] + list(args.rest),
+                           cwd=str(ROOT), env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"))
+
+
 def cmd_verify(args) -> int:
     import asyncio
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -486,6 +493,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("summary", help="journal base rate (flags pass through)"); p.set_defaults(fn=cmd_summary, passthrough=True)
     p = sub.add_parser("sweep", help="exit-rule sweep (flags pass through)"); p.set_defaults(fn=cmd_sweep, passthrough=True)
     p = sub.add_parser("verify", help="live check of the curve decoder"); p.set_defaults(fn=cmd_verify, passthrough=True)
+    p = sub.add_parser("telegram", help="set up Telegram alerts (finds your chat id)"); p.set_defaults(fn=cmd_telegram, passthrough=True)
     p = sub.add_parser("wipe-sim", help="delete sim_replay rows"); p.set_defaults(fn=cmd_wipe_sim)
     p = sub.add_parser("test", help="run the offline tests"); p.add_argument("-v", "--verbose", action="store_true"); p.set_defaults(fn=cmd_test)
     p = sub.add_parser("help"); p.set_defaults(fn=cmd_help)
