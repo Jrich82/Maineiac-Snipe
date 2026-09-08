@@ -396,3 +396,79 @@ class TestDataDirOverride(unittest.TestCase):
             self.assertFalse([c for c in checks if c["check"] == "data dir sync"])
         finally:
             db.DB_DIR = old
+
+
+class TestConsoleEncoding(unittest.TestCase):
+    """
+    The bot prints emoji. Redirected to a file on Windows, Python picks the ANSI
+    code page and the first emoji raises inside init_db() -> lifespan, which
+    aborts application startup. It works interactively and dies headless, which
+    is exactly how an unattended run is started. CI is Linux and never sees it.
+    """
+
+    def test_reconfigures_a_cp1252_stream_to_utf8(self):
+        import io
+        from bot.console import ensure_utf8_stdout
+        real_out, real_err = sys.stdout, sys.stderr
+        try:
+            sys.stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+            sys.stderr = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+            with self.assertRaises(UnicodeEncodeError):
+                sys.stdout.write("✅"); sys.stdout.flush()
+
+            ensure_utf8_stdout()
+            self.assertEqual(sys.stdout.encoding.lower().replace("-", ""), "utf8")
+            sys.stdout.write("[DATABASE] ✅ ok"); sys.stdout.flush()
+        finally:
+            sys.stdout, sys.stderr = real_out, real_err
+
+    def test_survives_a_stream_without_reconfigure(self):
+        """Some wrapped streams have no reconfigure; that must not raise."""
+        import io
+        from bot.console import ensure_utf8_stdout
+        real_out = sys.stdout
+        try:
+            sys.stdout = io.StringIO()   # no .reconfigure
+            ensure_utf8_stdout()          # must be a no-op, not an error
+        finally:
+            sys.stdout = real_out
+
+    def test_entry_points_call_it(self):
+        for mod in ("api/server.py", "bot/cli.py"):
+            src = (ROOT / mod).read_text(encoding="utf-8")
+            self.assertIn("ensure_utf8_stdout()", src, f"{mod} must harden stdout")
+
+
+class TestDataDirFromDotEnv(unittest.TestCase):
+    """
+    Regression: DATA_DIR set in .env was ignored.
+
+    state.py imports bot.database before bot.config, so bot.database read
+    os.getenv("DATA_DIR") before load_dotenv() had run. Setting it as a shell
+    variable worked; setting it in .env — the way anyone actually would — did
+    not, and the bot silently kept writing to the OneDrive folder the setting
+    exists to escape.
+
+    Run in a subprocess with a real .env so the true import order is exercised;
+    reloading modules in-process would not reproduce it.
+    """
+
+    def test_dotenv_data_dir_is_honoured_under_real_import_order(self):
+        import subprocess, tempfile, textwrap
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "chosen"
+            (Path(tmp) / ".env").write_text(
+                f"PAPER_MODE=true\nCONFIRM_LIVE=\nDATA_DIR={target}\n", encoding="utf-8")
+            code = textwrap.dedent("""
+                import bot.state                      # forces database-before-config
+                from bot.database import DB_DIR
+                print(DB_DIR)
+            """)
+            env = dict(os.environ)
+            env.pop("DATA_DIR", None)                 # must come from .env, not the shell
+            env["PYTHONPATH"] = str(ROOT)
+            env["PYTHONUTF8"] = "1"
+            r = subprocess.run([sys.executable, "-c", code], cwd=tmp, env=env,
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip().splitlines()[-1], str(target))
