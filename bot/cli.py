@@ -13,6 +13,7 @@ Commands
   sweep        Exit-rule sweep: python -m bot.sweep (accepts its flags)
   verify       Live check of the bonding-curve decoder (needs RPC access)
   token        Where the API token lives; --show prints it
+  metadata     Backfill token metadata (socials) from each launch's uri
   wipe-sim     Delete sim_replay rows from the journal/learner
   test         Run the offline test suite
   help         This text
@@ -432,6 +433,36 @@ def cmd_sweep(args) -> int:
     return main(args.rest)
 
 
+def cmd_metadata(args) -> int:
+    """Backfill token metadata: open each launch's uri and record its socials."""
+    import asyncio
+    from bot import database as db
+    from bot import metadata
+
+    st = db.get_metadata_stats()
+    seen = st.pop("_uris_seen", 0)
+    done = sum(st.values())
+    _print(f"metadata: {done} of {seen} distinct uris fetched  {st or ''}")
+    if args.stats:
+        return 0
+
+    remaining = args.limit
+    total = {"fetched": 0, "ok": 0, "failed": 0}
+    while remaining > 0:
+        batch = db.get_metadata_pending(limit=min(50, remaining),
+                                        retry_failed=args.retry_failed, order=args.order)
+        if not batch:
+            break
+        r = asyncio.run(metadata.fetch_batch(batch))
+        for k in total:
+            total[k] += r[k]
+        remaining -= len(batch)
+        _print(f"  +{r['fetched']:>3}  ok {r['ok']:>3}  failed {r['failed']:>3}   "
+               f"(total {total['fetched']})")
+    _print(f"done: {total}")
+    return 0
+
+
 def cmd_verify(args) -> int:
     import asyncio
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -486,6 +517,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("summary", help="journal base rate (flags pass through)"); p.set_defaults(fn=cmd_summary, passthrough=True)
     p = sub.add_parser("sweep", help="exit-rule sweep (flags pass through)"); p.set_defaults(fn=cmd_sweep, passthrough=True)
     p = sub.add_parser("verify", help="live check of the curve decoder"); p.set_defaults(fn=cmd_verify, passthrough=True)
+    p = sub.add_parser("metadata", help="backfill token metadata (socials) from each launch's uri")
+    p.add_argument("--limit", type=int, default=500, help="how many uris to fetch this run")
+    p.add_argument("--stats", action="store_true", help="just report coverage")
+    p.add_argument("--retry-failed", action="store_true", help="also re-try uris that failed before")
+    p.add_argument("--order", default="spread", choices=("spread", "newest", "oldest"),
+                   help="spread (default) samples across the whole window; newest keeps up with live")
+    p.set_defaults(fn=cmd_metadata)
     p = sub.add_parser("wipe-sim", help="delete sim_replay rows"); p.set_defaults(fn=cmd_wipe_sim)
     p = sub.add_parser("test", help="run the offline tests"); p.add_argument("-v", "--verbose", action="store_true"); p.set_defaults(fn=cmd_test)
     p = sub.add_parser("help"); p.set_defaults(fn=cmd_help)
