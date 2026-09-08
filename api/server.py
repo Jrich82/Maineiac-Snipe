@@ -99,6 +99,9 @@ async def lifespan(app: FastAPI):
     tasks.append(asyncio.create_task(run_path_logger(), name="journal"))
 
     tasks.append(asyncio.create_task(run_health_watchdog(), name="watchdog"))
+
+    from bot.metadata import run_metadata_logger
+    tasks.append(asyncio.create_task(run_metadata_logger(), name="metadata"))
     app.state.tasks = tasks
 
     from bot.limits import get_state as _limits_state

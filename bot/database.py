@@ -121,6 +121,31 @@ def init_db():
         "extra": "TEXT DEFAULT '{}'",          # full position dict (json) for lossless reload
     })
 
+    # ── Token metadata, fetched from the launch's uri ───────
+    # Keyed by uri, not mint: several launches share one metadata document
+    # (about 25% of them), and fetching it once is both faster and politer to
+    # the gateways. Socials are the one entry feature with measured lift in the
+    # literature that this bot was not looking at.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS token_metadata (
+            uri TEXT PRIMARY KEY,
+            fetched_at TEXT NOT NULL,
+            status TEXT NOT NULL,          -- ok | http_error | bad_json | unreachable
+            http_status INTEGER DEFAULT 0,
+            has_twitter INTEGER DEFAULT 0,
+            has_telegram INTEGER DEFAULT 0,
+            has_website INTEGER DEFAULT 0,
+            socials INTEGER DEFAULT 0,     -- 0-3, the count of the three above
+            twitter TEXT DEFAULT '',
+            telegram TEXT DEFAULT '',
+            website TEXT DEFAULT '',
+            created_on TEXT DEFAULT '',    -- pump.fun, rapidlaunch.io, ...
+            description_len INTEGER DEFAULT 0,
+            error TEXT DEFAULT ''
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_token_metadata_status ON token_metadata(status)")
+
     # ── Watched wallets for copy trading ────────────────────
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS wallets (
@@ -545,6 +570,8 @@ def load_paper_token_balances() -> list[dict]:
 OUTCOME_FEATURE_COLUMNS = (
     "dev_buy_pct_of_curve", "market_cap_sol", "initial_buy", "v_sol", "curve_pct_est",
 )
+# Joined in from token_metadata rather than stored on the decision.
+OUTCOME_METADATA_COLUMNS = ("socials", "has_twitter", "has_telegram", "has_website")
 
 
 def get_outcome_features(checkpoint_s: int = 3600, since: str | None = None,
@@ -554,12 +581,17 @@ def get_outcome_features(checkpoint_s: int = 3600, since: str | None = None,
     `checkpoint_s`: its entry features and the ratio between the two.
     """
     cols = ", ".join(f"d.{c}" for c in OUTCOME_FEATURE_COLUMNS)
+    # LEFT JOIN, not JOIN: a launch whose metadata has not been fetched yet must
+    # still appear in every other breakdown. Socials-based fields drop the NULLs
+    # themselves, so an unfetched backlog narrows that one analysis and no other.
     sql = f"""
         SELECT d.mint, d.seen_at, d.uri, d.trader_public_key, {cols},
+               m.socials, m.has_twitter, m.has_telegram, m.has_website, m.created_on,
                p1.price_sol_per_token / p0.price_sol_per_token AS ratio
         FROM decisions d
         JOIN candidate_path p0 ON p0.decision_id = d.decision_id AND p0.checkpoint_s = 0
         JOIN candidate_path p1 ON p1.decision_id = d.decision_id AND p1.checkpoint_s = ?
+        LEFT JOIN token_metadata m ON m.uri = d.uri AND m.status = 'ok'
         WHERE p0.price_sol_per_token > 0 AND p1.price_sol_per_token IS NOT NULL
     """
     params: list = [checkpoint_s]
@@ -591,6 +623,81 @@ def get_decision_counts_by_pool(since: str | None = None) -> dict[str, dict[str,
     try:
         return {(r["pool"] or "unknown"): {"seen": r["seen"], "with_curve": r["with_curve"] or 0}
                 for r in conn.execute(sql, params).fetchall()}
+    finally:
+        conn.close()
+
+
+def get_metadata_pending(limit: int = 200, retry_failed: bool = False,
+                         order: str = "newest") -> list[str]:
+    """
+    Distinct launch metadata URIs with no row yet.
+
+    `order` matters more than it looks. "newest" keeps the live loop current,
+    but a backlog drained newest-first makes the fetched set a recent slice of
+    the window rather than a sample of it, and any analysis run against it
+    inherits that bias — the sub-sample's own base rate drifts away from the
+    journal's. "spread" draws at random across the whole window instead, which
+    is what a backfill wants.
+
+    Failures are kept rather than retried by default: a gateway that 404s or
+    times out generally keeps doing so, and re-queuing them forever would starve
+    new launches behind a growing wall of dead links.
+    """
+    ordering = {"newest": "newest DESC", "oldest": "newest ASC", "spread": "RANDOM()"}
+    if order not in ordering:
+        raise ValueError(f"order must be one of {sorted(ordering)}")
+    sql = """
+        SELECT d.uri, MAX(d.seen_at) AS newest
+        FROM decisions d
+        LEFT JOIN token_metadata m ON m.uri = d.uri
+        WHERE d.uri IS NOT NULL AND d.uri != ''
+          AND (m.uri IS NULL {retry})
+        GROUP BY d.uri ORDER BY {order} LIMIT ?
+    """.format(retry=" OR m.status != 'ok'" if retry_failed else "",
+               order=ordering[order])
+    conn = _get_connection()
+    try:
+        return [r["uri"] for r in conn.execute(sql, (limit,)).fetchall()]
+    finally:
+        conn.close()
+
+
+def save_metadata(row: dict) -> None:
+    """Upsert one metadata result. Idempotent on uri."""
+    conn = _get_connection()
+    try:
+        conn.execute("""
+            INSERT INTO token_metadata
+              (uri, fetched_at, status, http_status, has_twitter, has_telegram,
+               has_website, socials, twitter, telegram, website, created_on,
+               description_len, error)
+            VALUES (:uri,:fetched_at,:status,:http_status,:has_twitter,:has_telegram,
+                    :has_website,:socials,:twitter,:telegram,:website,:created_on,
+                    :description_len,:error)
+            ON CONFLICT(uri) DO UPDATE SET
+              fetched_at=excluded.fetched_at, status=excluded.status,
+              http_status=excluded.http_status, has_twitter=excluded.has_twitter,
+              has_telegram=excluded.has_telegram, has_website=excluded.has_website,
+              socials=excluded.socials, twitter=excluded.twitter,
+              telegram=excluded.telegram, website=excluded.website,
+              created_on=excluded.created_on, description_len=excluded.description_len,
+              error=excluded.error
+        """, row)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_metadata_stats() -> dict[str, int]:
+    conn = _get_connection()
+    try:
+        have = {r["status"]: r["n"] for r in conn.execute(
+            "SELECT status, COUNT(*) n FROM token_metadata GROUP BY status")}
+        total = conn.execute(
+            "SELECT COUNT(DISTINCT uri) n FROM decisions WHERE uri IS NOT NULL AND uri != ''"
+        ).fetchone()["n"]
+        have["_uris_seen"] = total
+        return have
     finally:
         conn.close()
 

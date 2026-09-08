@@ -463,6 +463,8 @@ def summarize(since_hours: float | None = None) -> dict[str, Any]:
 # decisions column. market_cap_sol and initial_buy correlate at about 0.89 on
 # real data, so they are near-duplicates rather than two independent signals.
 BREAKDOWN_FIELDS = {
+    "socials": "socials",
+    "twitter": "has_twitter",
     "dev_buy": "dev_buy_pct_of_curve",
     "market_cap": "market_cap_sol",
     "initial_buy": "initial_buy",
@@ -507,7 +509,9 @@ def breakdown(field: str, *, checkpoint_s: int = 3600, buckets: int = 5,
     a feature without lift returns the base rate five times.
     """
     col = BREAKDOWN_FIELDS.get(field, field)
-    if col not in db.OUTCOME_FEATURE_COLUMNS and col not in DERIVED_FIELDS:
+    if (col not in db.OUTCOME_FEATURE_COLUMNS
+            and col not in db.OUTCOME_METADATA_COLUMNS
+            and col not in DERIVED_FIELDS):
         raise ValueError(f"unknown field {field!r}; try one of: "
                          + ", ".join(list(BREAKDOWN_FIELDS) + sorted(DERIVED_FIELDS)))
     since = _iso(_utcnow() - timedelta(hours=since_hours)) if since_hours else None
@@ -519,18 +523,34 @@ def breakdown(field: str, *, checkpoint_s: int = 3600, buckets: int = 5,
              if isinstance(r.get(col), (int, float)) and r.get("ratio") is not None]
     pairs.sort(key=lambda t: t[0])
 
+    # A discrete feature must be grouped by value, not sliced into equal counts.
+    # socials is 0-3; quantile slicing puts identical values in different buckets
+    # and prints two rows both labelled "0 - 0" with different medians, which
+    # reads as a finding and is purely an artefact of where the tie was cut.
+    distinct = {v for v, _ in pairs}
+    chunks: list[list[tuple[float, float]]] = []
+    if pairs and len(distinct) <= max(buckets, 12):
+        by_value: dict[float, list[tuple[float, float]]] = {}
+        for v, o in pairs:
+            by_value.setdefault(v, []).append((v, o))
+        chunks = [by_value[v] for v in sorted(by_value)]
+    elif pairs:
+        size = max(1, len(pairs) // buckets)
+        chunks = [pairs[i * size:] if i == buckets - 1 else pairs[i * size:(i + 1) * size]
+                  for i in range(buckets)]
+
     out_buckets = []
     if pairs:
-        size = max(1, len(pairs) // buckets)
-        for i in range(buckets):
-            chunk = pairs[i * size:] if i == buckets - 1 else pairs[i * size:(i + 1) * size]
+        for i, chunk in enumerate(chunks):
             if not chunk:
                 continue
             outcomes = sorted(o for _, o in chunk)
             n = len(outcomes)
+            lo, hi = chunk[0][0], chunk[-1][0]
             out_buckets.append({
                 "bucket": i + 1,
-                "range": [round(chunk[0][0], 6), round(chunk[-1][0], 6)],
+                "range": [round(lo, 6), round(hi, 6)],
+                "discrete": lo == hi,
                 "n": n,
                 "ratio_median": round(_quantile(outcomes, 0.5), 6),
                 "ratio_p10": round(_quantile(outcomes, 0.10), 6),
@@ -562,8 +582,9 @@ def _print_breakdown(b: dict[str, Any]) -> None:
     print("  %-24s %7s %9s %9s %10s" % ("range", "n", "median", ">=2.35x", "<=0.824x"))
     for row in b["buckets"]:
         lo, hi = row["range"]
+        label = f"{lo:.4g}" if row.get("discrete") else f"{lo:.4g} - {hi:.4g}"
         print("  %-24s %7d %9.3f %8.1f%% %9.1f%%" % (
-            f"{lo:.4g} - {hi:.4g}", row["n"], row["ratio_median"],
+            label, row["n"], row["ratio_median"],
             row["pct_ge_2_35x"], row["pct_le_0_824x"]))
 
 

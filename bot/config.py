@@ -191,6 +191,16 @@ HEALTH_TRADER_STALE_SECONDS = int(os.getenv("HEALTH_TRADER_STALE_SECONDS", "60")
 HEALTH_JOURNAL_STALE_SECONDS = int(os.getenv("HEALTH_JOURNAL_STALE_SECONDS", "60"))
 HEALTH_DEFAULT_STALE_SECONDS = int(os.getenv("HEALTH_DEFAULT_STALE_SECONDS", "900"))
 
+# Token metadata (bot/metadata.py): open the uri each launch carries and record
+# whether it declares socials. Records only; never gates a trade. Deliberately
+# slow — nothing waits on it, and the gateways serving these are free public
+# infrastructure.
+METADATA_ENABLED = os.getenv("METADATA_ENABLED", "true").lower() == "true"
+METADATA_TICK_SECONDS = int(os.getenv("METADATA_TICK_SECONDS", "30"))
+METADATA_BATCH = int(os.getenv("METADATA_BATCH", "25"))
+METADATA_CONCURRENCY = int(os.getenv("METADATA_CONCURRENCY", "5"))
+METADATA_TIMEOUT_SECONDS = float(os.getenv("METADATA_TIMEOUT_SECONDS", "12"))
+
 # Live execution settlement (bot/settlement.py)
 CONFIRM_TIMEOUT_SECONDS = float(os.getenv("CONFIRM_TIMEOUT_SECONDS", "30"))   # bounded wait per tx
 CONFIRM_POLL_SECONDS = float(os.getenv("CONFIRM_POLL_SECONDS", "1.0"))

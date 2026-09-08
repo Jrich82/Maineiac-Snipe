@@ -90,12 +90,22 @@ class TestBreakdown(unittest.TestCase):
         spread = max(r["ratio_median"] for r in b["buckets"]) - min(r["ratio_median"] for r in b["buckets"])
         self.assertLess(spread, 1.05, "an unrelated feature should not separate outcomes")
 
-    def test_buckets_are_equal_count_not_equal_width(self):
-        for i in range(150):
-            self._candidate(dev_buy=(0.001 if i < 140 else 900.0), ratio=1.0)
+    def test_continuous_buckets_are_equal_count_not_equal_width(self):
+        """
+        A heavily skewed continuous feature: 140 values crowded near zero and
+        10 far out. Equal-width bucketing would put 140 rows in one bucket;
+        equal-count keeps the groups comparable.
+        """
+        for i in range(140):
+            self._candidate(dev_buy=0.001 + i * 1e-6, ratio=1.0)
+        for i in range(10):
+            self._candidate(dev_buy=900.0 + i, ratio=1.0)
         b = journal.breakdown("dev_buy", buckets=3)
         counts = [r["n"] for r in b["buckets"]]
+        self.assertEqual(len(counts), 3)
         self.assertLessEqual(max(counts) - min(counts), 2, f"skewed feature broke bucketing: {counts}")
+        self.assertFalse(any(r["discrete"] for r in b["buckets"]),
+                         "150 distinct values is continuous, not discrete")
 
     def test_bonk_rows_are_excluded_by_default(self):
         for i in range(20):
