@@ -538,6 +538,63 @@ def load_paper_token_balances() -> list[dict]:
 
 # ── ANALYTICS QUERIES ──────────────────────────────────────
 
+# Entry features joined to the outcome they produced, for bot.journal --by.
+# Only pool='pump' by default: the feed also carries bonk launches, and those
+# arrive with no bonding_curve key, so nothing prices them and they would
+# otherwise sit in every denominator as permanent no-data.
+OUTCOME_FEATURE_COLUMNS = (
+    "dev_buy_pct_of_curve", "market_cap_sol", "initial_buy", "v_sol", "curve_pct_est",
+)
+
+
+def get_outcome_features(checkpoint_s: int = 3600, since: str | None = None,
+                         pool: str = "pump", limit: int = 5_000_000) -> list[dict]:
+    """
+    One row per tracked candidate that has both a launch price and a price at
+    `checkpoint_s`: its entry features and the ratio between the two.
+    """
+    cols = ", ".join(f"d.{c}" for c in OUTCOME_FEATURE_COLUMNS)
+    sql = f"""
+        SELECT d.mint, d.seen_at, d.uri, d.trader_public_key, {cols},
+               p1.price_sol_per_token / p0.price_sol_per_token AS ratio
+        FROM decisions d
+        JOIN candidate_path p0 ON p0.decision_id = d.decision_id AND p0.checkpoint_s = 0
+        JOIN candidate_path p1 ON p1.decision_id = d.decision_id AND p1.checkpoint_s = ?
+        WHERE p0.price_sol_per_token > 0 AND p1.price_sol_per_token IS NOT NULL
+    """
+    params: list = [checkpoint_s]
+    if pool:
+        sql += " AND d.pool = ?"; params.append(pool)
+    if since:
+        sql += " AND d.seen_at >= ?"; params.append(since)
+    sql += " ORDER BY d.seen_at LIMIT ?"; params.append(limit)
+    conn = _get_connection()
+    try:
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def get_decision_counts_by_pool(since: str | None = None) -> dict[str, dict[str, int]]:
+    """Per launchpad: how many were seen, and how many could actually be priced."""
+    sql = """
+        SELECT d.pool,
+               COUNT(*) AS seen,
+               SUM(CASE WHEN d.bonding_curve IS NOT NULL AND d.bonding_curve != '' THEN 1 ELSE 0 END) AS with_curve
+        FROM decisions d
+    """
+    params: list = []
+    if since:
+        sql += " WHERE d.seen_at >= ?"; params.append(since)
+    sql += " GROUP BY d.pool ORDER BY seen DESC"
+    conn = _get_connection()
+    try:
+        return {(r["pool"] or "unknown"): {"seen": r["seen"], "with_curve": r["with_curve"] or 0}
+                for r in conn.execute(sql, params).fetchall()}
+    finally:
+        conn.close()
+
+
 def get_analytics(mode: str | None = None, include_sim: bool | None = None) -> dict:
     """
     Calculate trading analytics from the trade history.
