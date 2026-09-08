@@ -5,11 +5,19 @@ Everything runs through one command. On Windows use `maineiac <command>` (or dou
 ## 1. First-time setup (once)
 
 ```powershell
-pip install -r requirements.txt
-copy .env.example .env          # defaults are paper mode; nothing to edit to start
-cd dashboard && npm install && cd ..
+py -3.13 -m venv .venv          # optional but recommended; maineiac uses it automatically
+.venv\Scripts\pip install -r requirements.txt
+copy .env.example .env          # paper mode, auto-entry off: the recommended starting point
+cd dashboard; npm install; cd ..
 maineiac doctor                 # every line should be PASS, WARN, or INFO. Fix any FAIL.
 ```
+
+`maineiac` prefers `.venv` when one exists and falls back to whatever `python` is
+on PATH. Without a venv, install the requirements into that Python instead.
+
+`doctor` makes a real `getSlot` call, so `[PASS] rpc` means your key works — not
+just that the host answered. Paper mode needs `RPC_URL` as much as live does:
+the journal reads bonding-curve prices over it.
 
 You do **not** need a private key, a Helius URL, or Telegram to run in paper mode.
 
