@@ -555,7 +555,7 @@ def get_outcome_features(checkpoint_s: int = 3600, since: str | None = None,
     """
     cols = ", ".join(f"d.{c}" for c in OUTCOME_FEATURE_COLUMNS)
     sql = f"""
-        SELECT d.mint, d.seen_at, d.uri, {cols},
+        SELECT d.mint, d.seen_at, d.uri, d.trader_public_key, {cols},
                p1.price_sol_per_token / p0.price_sol_per_token AS ratio
         FROM decisions d
         JOIN candidate_path p0 ON p0.decision_id = d.decision_id AND p0.checkpoint_s = 0

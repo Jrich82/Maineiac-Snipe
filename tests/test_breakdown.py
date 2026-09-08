@@ -137,3 +137,76 @@ class TestBreakdown(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCreatorHistory(unittest.TestCase):
+    """
+    creator_nth is derived, not stored: how many launches this wallet had
+    already made when this one appeared. It matters because on real data it
+    separates outcomes as strongly as the raw fields do, and independently of
+    them — every stored numeric field turns out to be the creator's initial buy
+    rescaled (they correlate at 1.000), so the journal holds one signal, not five.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        db.DB_DIR = Path(cls._tmp.name)
+        db.DB_PATH = Path(cls._tmp.name) / "ch.db"
+        db._schema_ready.clear()
+        db.init_db()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        conn = db._get_connection()
+        conn.execute("DELETE FROM candidate_path")
+        conn.execute("DELETE FROM decisions")
+        conn.commit(); conn.close()
+
+    def _launch(self, dev, when, ratio):
+        did = uuid.uuid4().hex
+        conn = db._get_connection()
+        conn.execute(
+            "INSERT INTO decisions (decision_id, seen_at, source, mint, symbol, mode, "
+            "filter_score, score, gate, reasons, decision, block_reason, pool, bonding_curve, "
+            "trader_public_key, dev_buy_pct_of_curve, market_cap_sol, initial_buy, v_sol, curve_pct_est) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (did, when, "pump.fun", "M" + did[:8], "T", "paper", 10, 10, 65, "[]",
+             "SKIP_AUTO_OFF", "AUTO_SNIPE=false", "pump", "C" + did[:8], dev,
+             1.0, 30.0, 1e6, 30.0, 1.0))
+        for cp, price in ((0, 1.0), (3600, ratio)):
+            conn.execute(
+                "INSERT INTO candidate_path (decision_id, checkpoint_s, observed_at, status, "
+                "price_sol_per_token, complete) VALUES (?,?,?,?,?,0)",
+                (did, cp, when, "ok", price))
+        conn.commit(); conn.close()
+
+    def test_counts_prior_launches_in_time_order(self):
+        for i in range(6):
+            self._launch("devA", f"2026-09-08T00:0{i}:00", 1.0)
+        self._launch("devB", "2026-09-08T00:07:00", 1.0)
+        rows = db.get_outcome_features()
+        journal._creator_nth(rows)
+        by_dev = {}
+        for r in sorted(rows, key=lambda r: r["seen_at"]):
+            by_dev.setdefault(r["trader_public_key"], []).append(r["creator_nth"])
+        self.assertEqual(by_dev["devA"], [0, 1, 2, 3, 4, 5])
+        self.assertEqual(by_dev["devB"], [0], "a different wallet starts its own count")
+
+    def test_serial_launchers_separate_from_first_timers(self):
+        for i in range(60):                      # one wallet, many launches, bad outcomes
+            self._launch("serial", f"2026-09-08T01:{i:02d}:00", 0.5)
+        for i in range(60):                      # sixty wallets, one launch each, flat
+            self._launch(f"fresh{i}", f"2026-09-08T02:{i:02d}:00", 1.0)
+        b = journal.breakdown("creator_nth", buckets=2)
+        first, later = b["buckets"][0], b["buckets"][-1]
+        self.assertGreater(first["ratio_median"], later["ratio_median"])
+        self.assertLess(first["pct_le_0_824x"], later["pct_le_0_824x"])
+
+    def test_creator_nth_is_offered_by_name(self):
+        self._launch("devA", "2026-09-08T00:00:00", 1.0)
+        self._launch("devA", "2026-09-08T00:01:00", 1.0)
+        self.assertEqual(journal.breakdown("creator_nth", buckets=2)["column"], "creator_nth")

@@ -471,6 +471,22 @@ BREAKDOWN_FIELDS = {
 }
 
 
+# Derived, not a stored column: how many launches this creator had already made
+# in the journal when this one appeared. Independent of how much they bought,
+# and on real data a larger separator than any of the raw fields.
+DERIVED_FIELDS = {"creator_nth"}
+
+
+def _creator_nth(rows: list[dict]) -> None:
+    """Annotate each row (oldest first) with the creator's prior launch count."""
+    seen: dict[str, int] = {}
+    for r in rows:
+        dev = r.get("trader_public_key") or ""
+        r["creator_nth"] = seen.get(dev, 0) if dev else None
+        if dev:
+            seen[dev] = seen.get(dev, 0) + 1
+
+
 def _quantile(sorted_vals: list[float], q: float) -> float:
     if not sorted_vals:
         return float("nan")
@@ -491,10 +507,13 @@ def breakdown(field: str, *, checkpoint_s: int = 3600, buckets: int = 5,
     a feature without lift returns the base rate five times.
     """
     col = BREAKDOWN_FIELDS.get(field, field)
-    if col not in db.OUTCOME_FEATURE_COLUMNS:
-        raise ValueError(f"unknown field {field!r}; try one of: {', '.join(BREAKDOWN_FIELDS)}")
+    if col not in db.OUTCOME_FEATURE_COLUMNS and col not in DERIVED_FIELDS:
+        raise ValueError(f"unknown field {field!r}; try one of: "
+                         + ", ".join(list(BREAKDOWN_FIELDS) + sorted(DERIVED_FIELDS)))
     since = _iso(_utcnow() - timedelta(hours=since_hours)) if since_hours else None
     rows = db.get_outcome_features(checkpoint_s=checkpoint_s, since=since, pool=pool)
+    if col in DERIVED_FIELDS:
+        _creator_nth(rows)
 
     pairs = [(r[col], r["ratio"]) for r in rows
              if isinstance(r.get(col), (int, float)) and r.get("ratio") is not None]
@@ -554,7 +573,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hours", type=float, default=None, help="restrict to the last N hours")
     ap.add_argument("--export", metavar="CSV", help="write the (decision, checkpoint, price) matrix to CSV")
     ap.add_argument("--by", metavar="FIELD",
-                    help="split outcomes by an entry feature: " + ", ".join(BREAKDOWN_FIELDS))
+                    help="split outcomes by an entry feature: "
+                         + ", ".join(list(BREAKDOWN_FIELDS) + sorted(DERIVED_FIELDS)))
     ap.add_argument("--at", type=int, default=3600, metavar="SECONDS",
                     help="checkpoint to measure the outcome at (default 3600)")
     ap.add_argument("--buckets", type=int, default=5, help="how many equal-count buckets (default 5)")
