@@ -198,7 +198,11 @@ HEALTH_DEFAULT_STALE_SECONDS = int(os.getenv("HEALTH_DEFAULT_STALE_SECONDS", "90
 METADATA_ENABLED = os.getenv("METADATA_ENABLED", "true").lower() == "true"
 METADATA_TICK_SECONDS = int(os.getenv("METADATA_TICK_SECONDS", "30"))
 METADATA_BATCH = int(os.getenv("METADATA_BATCH", "25"))
-METADATA_CONCURRENCY = int(os.getenv("METADATA_CONCURRENCY", "5"))
+METADATA_CONCURRENCY = int(os.getenv("METADATA_CONCURRENCY", "4"))
+# Two thirds of these documents live on ipfs.io, so an overall limit is not a
+# limit at all. Per-host is the one that keeps us welcome.
+METADATA_PER_HOST = int(os.getenv("METADATA_PER_HOST", "2"))
+METADATA_HOST_DELAY_SECONDS = float(os.getenv("METADATA_HOST_DELAY_SECONDS", "0.35"))
 METADATA_TIMEOUT_SECONDS = float(os.getenv("METADATA_TIMEOUT_SECONDS", "12"))
 
 # Live execution settlement (bot/settlement.py)

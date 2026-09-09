@@ -641,7 +641,9 @@ def get_metadata_pending(limit: int = 200, retry_failed: bool = False,
 
     Failures are kept rather than retried by default: a gateway that 404s or
     times out generally keeps doing so, and re-queuing them forever would starve
-    new launches behind a growing wall of dead links.
+    new launches behind a growing wall of dead links. `rate_limited` is the
+    exception and is always re-offered — a 429 says the document is fine and we
+    asked too fast, which is a statement about us, not about the document.
     """
     ordering = {"newest": "newest DESC", "oldest": "newest ASC", "spread": "RANDOM()"}
     if order not in ordering:
@@ -651,7 +653,7 @@ def get_metadata_pending(limit: int = 200, retry_failed: bool = False,
         FROM decisions d
         LEFT JOIN token_metadata m ON m.uri = d.uri
         WHERE d.uri IS NOT NULL AND d.uri != ''
-          AND (m.uri IS NULL {retry})
+          AND (m.uri IS NULL OR m.status = 'rate_limited' {retry})
         GROUP BY d.uri ORDER BY {order} LIMIT ?
     """.format(retry=" OR m.status != 'ok'" if retry_failed else "",
                order=ordering[order])

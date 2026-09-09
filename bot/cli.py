@@ -447,7 +447,7 @@ def cmd_metadata(args) -> int:
         return 0
 
     remaining = args.limit
-    total = {"fetched": 0, "ok": 0, "failed": 0}
+    total = {"fetched": 0, "ok": 0, "failed": 0, "rate_limited": 0}
     while remaining > 0:
         batch = db.get_metadata_pending(limit=min(50, remaining),
                                         retry_failed=args.retry_failed, order=args.order)
@@ -457,8 +457,13 @@ def cmd_metadata(args) -> int:
         for k in total:
             total[k] += r[k]
         remaining -= len(batch)
-        _print(f"  +{r['fetched']:>3}  ok {r['ok']:>3}  failed {r['failed']:>3}   "
-               f"(total {total['fetched']})")
+        _print(f"  +{r['fetched']:>3}  ok {r['ok']:>3}  rate-limited {r['rate_limited']:>3}  "
+               f"failed {r['failed']:>3}   (total ok {total['ok']})")
+        if r["rate_limited"] and not r["ok"]:
+            _print("  the gateways are throttling; stopping here so they stay willing. "
+                   "Rate-limited uris stay in the queue and the background loop will pick "
+                   "them up slowly.")
+            break
     _print(f"done: {total}")
     return 0
 
