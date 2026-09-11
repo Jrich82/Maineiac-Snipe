@@ -27,6 +27,7 @@ Run:
   python -m bot.sweep --size 0.5 --hours 72
   python -m bot.sweep --json
   python -m bot.sweep --export sweep.csv
+  python -m bot.sweep --kind mayhem        # Mayhem-mode curves instead of ordinary ones
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from typing import Any
 
 from bot import config as cfg
 from bot import database as db
+from bot import journal
 
 TOKEN_DECIMALS = 6
 LAMPORTS = 1_000_000_000
@@ -139,13 +141,16 @@ class Path:
     points: list[dict] = field(default_factory=list)  # sorted by checkpoint_s, each with v_sol/v_tok/status
 
 
-def load_paths(since_hours: float | None = None) -> list[Path]:
+def load_paths(since_hours: float | None = None, kind: str = "sol") -> list[Path]:
+    """Journaled paths for one kind of curve (bot.journal.curve_kind); kind="" loads every kind."""
     since = None
     if since_hours:
         since = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=since_hours)).isoformat()
     rows = db.get_path_matrix(since=since, limit=10_000_000)
     by_id: dict[str, Path] = {}
     for r in rows:
+        if kind and journal.curve_kind(r.get("curve_quote"), r.get("curve_mayhem")) != kind:
+            continue
         p = by_id.get(r["decision_id"])
         if p is None:
             p = Path(r["decision_id"], r.get("mint") or "", r.get("symbol") or "", r.get("seen_at") or "")
@@ -273,12 +278,13 @@ def evaluate(rules: list[Rule], paths: list[Path], size_sol: float, entry_cp: in
 
 
 def run(size_sol: float | None = None, since_hours: float | None = None, entry_cp: int = 30,
-        rules: list[Rule] | None = None) -> dict[str, Any]:
+        rules: list[Rule] | None = None, kind: str = "sol") -> dict[str, Any]:
     size = float(size_sol if size_sol is not None else getattr(cfg, "BUY_AMOUNT_SOL", 0.5))
-    paths = load_paths(since_hours)
+    paths = load_paths(since_hours, kind=kind)
     usable = [p for p in paths if len(p.points) >= 2]
     table = evaluate(rules or default_grid(), usable, size, entry_cp)
     return {
+        "kind": kind,
         "paths_total": len(paths), "paths_usable": len(usable), "size_sol": size, "entry_checkpoint_s": entry_cp,
         "fee_bps": _fee_bps(), "tx_cost_sol_per_leg": _tx_cost_sol(),
         "assumptions": [
@@ -293,7 +299,7 @@ def run(size_sol: float | None = None, since_hours: float | None = None, entry_c
 
 
 def _print_table(res: dict[str, Any], top: int = 25) -> None:
-    print(f"paths={res['paths_usable']}/{res['paths_total']} usable  size={res['size_sol']} SOL  "
+    print(f"kind={res['kind'] or 'all'}  paths={res['paths_usable']}/{res['paths_total']} usable  size={res['size_sol']} SOL  "
           f"entry=+{res['entry_checkpoint_s']}s  fee={res['fee_bps']}bps  tx={res['tx_cost_sol_per_leg']} SOL/leg")
     if not res["rules"]:
         print("No usable paths yet. Run the bot in paper mode so the journal collects checkpoints.")
@@ -314,8 +320,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--top", type=int, default=25)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--export", metavar="CSV", help="write every rule row to CSV")
+    ap.add_argument("--kind", default="sol", choices=["sol", "mayhem", "other_quote", ""],
+                    help="curve kind: sol (ordinary, default), mayhem, other_quote, '' for all")
     args = ap.parse_args(argv)
-    res = run(size_sol=args.size, since_hours=args.hours, entry_cp=args.entry_cp)
+    res = run(size_sol=args.size, since_hours=args.hours, entry_cp=args.entry_cp, kind=args.kind)
     if args.export:
         import csv
         with open(args.export, "w", newline="", encoding="utf-8") as fh:
