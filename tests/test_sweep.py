@@ -86,6 +86,17 @@ class SweepBase(unittest.TestCase):
                                        "mcap_sol": None, "complete": 0, "error": ""})
 
 
+class TestLoadPathsKind(SweepBase):
+    def test_load_paths_defaults_to_ordinary_curves(self):
+        from bot import sweep
+        for did in ("ORD", "MAY", "USD"):
+            self._path(did, {0: 30.0, 30: 31.0})
+        self.db.set_curve_kinds({"MAY": ("SOL", True), "USD": ("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", False)})
+        self.assertEqual([p.decision_id for p in sweep.load_paths()], ["ORD"])
+        self.assertEqual([p.decision_id for p in sweep.load_paths(kind="mayhem")], ["MAY"])
+        self.assertEqual(len(sweep.load_paths(kind="")), 3)
+
+
 class TestSimulate(SweepBase):
     def test_tp_rule_wins_on_a_doubling_path(self):
         from bot import sweep

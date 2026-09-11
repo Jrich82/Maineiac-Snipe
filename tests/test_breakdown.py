@@ -71,6 +71,17 @@ class TestBreakdown(unittest.TestCase):
         conn.commit(); conn.close()
         return did
 
+    def test_kind_keeps_the_three_markets_apart(self):
+        """Ordinary, Mayhem and other-quote curves never share a baseline unless asked."""
+        self._candidate(dev_buy=1.0, ratio=1.0)
+        mayhem = self._candidate(dev_buy=2.0, ratio=3.0)
+        other = self._candidate(dev_buy=3.0, ratio=0.1)
+        db.set_curve_kinds({mayhem: ("SOL", True), other: ("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", False)})
+        self.assertEqual(journal.breakdown("dev_buy")["n"], 1)
+        self.assertEqual(journal.breakdown("dev_buy", kind="mayhem")["n"], 1)
+        self.assertEqual(journal.breakdown("dev_buy", kind="other_quote")["n"], 1)
+        self.assertEqual(journal.breakdown("dev_buy", kind="")["n"], 3)
+
     def test_monotonic_feature_shows_lift(self):
         """A feature that predicts should move the median across buckets."""
         for i in range(200):

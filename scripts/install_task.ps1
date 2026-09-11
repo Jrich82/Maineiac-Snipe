@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Register (or remove) a Windows Scheduled Task that starts the bot at logon.
+    Register (or remove) a Windows Scheduled Task that starts the bot at boot.
 
 .DESCRIPTION
     The recommended way to run this bot is paper mode with AUTO_SNIPE=false for
@@ -9,10 +9,11 @@
     a reboot, a Windows update, or an accidental close. Collection then stops
     silently until someone notices.
 
-    This registers a per-user task that starts the API at logon and restarts it
-    if it exits. It runs `maineiac api`, not `maineiac start`: no dashboard and
-    no browser, because an unattended collector should not open windows. Open
-    the dashboard yourself with `maineiac dashboard` whenever you want to look.
+    This registers a per-user task that starts the API at boot -- before anyone
+    logs in -- and restarts it if it exits. It runs `maineiac api`, not
+    `maineiac start`: no dashboard and no browser, because an unattended
+    collector should not open windows. Open the dashboard yourself with
+    `maineiac dashboard` whenever you want to look.
 
     stdout and stderr go to <data dir>\bot.log so a crash leaves evidence. The
     journal itself is in SQLite and is unaffected either way.
@@ -98,12 +99,27 @@ Set-Content -Path $runner -Value $runnerBody -Encoding Ascii
 
 $action = New-ScheduledTaskAction -Execute $runner -WorkingDirectory $repo
 
-$trigger  = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+# Two triggers. A logon trigger alone does not survive a reboot: the task sits
+# waiting for someone to log in, and collection stays dark until they do. The
+# startup trigger closes that hole; the logon trigger stays as a fallback for a
+# task registered mid-session. MultipleInstances=IgnoreNew means the second one
+# cannot start a duplicate collector.
+$atStartup = New-ScheduledTaskTrigger -AtStartup
+$atStartup.Delay = 'PT1M'   # give networking a minute before the first RPC call
+$atLogon   = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$trigger   = @($atStartup, $atLogon)
+
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -StartWhenAvailable -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
     -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -Hidden
-$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+
+# S4U, not Interactive: the task has to start with nobody logged on. S4U runs as
+# this user without storing a password. Local access is what the collector needs
+# -- the venv, the repo, and the SQLite journal under the user profile -- plus
+# outbound network, which needs no user credentials. It does require the account
+# to hold the "Log on as a batch job" right, which local admins have by default.
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Limited
 
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
@@ -111,7 +127,7 @@ if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
 
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
     -Settings $settings -Principal $principal `
-    -Description 'Maineiac-Snipe: start the bot API at logon so the paper run survives reboots.' | Out-Null
+    -Description 'Maineiac-Snipe: start the bot API at boot so the paper run survives reboots.' | Out-Null
 
 Write-Host "Registered scheduled task '$TaskName'."
 Write-Host "  python  : $python"

@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import base58
 import httpx
 
 from bot import config as cfg
@@ -219,10 +220,19 @@ def record_result(decision_id: str | None, result: str, position_opened: bool | 
 # Pump program BondingCurve account (anchor): 8-byte discriminator, then
 #   virtual_token_reserves u64, virtual_sol_reserves u64,
 #   real_token_reserves u64,    real_sol_reserves u64,
-#   token_total_supply u64,     complete bool(u8), [creator pubkey 32 bytes]
-# Layout per the public pump program IDL; the decoder sanity-checks reserves.
+#   token_total_supply u64,     complete bool(u8) @48, creator pubkey @49,
+#   is_mayhem_mode bool(u8) @81, a further bool @82, quote mint pubkey @83.
+# Layout per the public pump program IDL through is_mayhem_mode. The quote mint
+# is not in the published IDL; it was identified on-chain: on a curve with a
+# non-zero @83, trades move the curve's balance in THAT mint and never its
+# lamports, and the program prices them off these same reserves. All zeros
+# means SOL. For any other quote the "sol" reserves are raw units of that asset,
+# so the account holds no SOL price at all.
 BONDING_CURVE_MIN_LEN = 49
 TOKEN_DECIMALS = 6
+CURVE_MAYHEM_OFFSET = 81
+CURVE_QUOTE_MINT_OFFSET = 83
+QUOTE_SOL = db.QUOTE_SOL
 
 
 def decode_bonding_curve(data_b64: str) -> dict[str, Any]:
@@ -231,7 +241,14 @@ def decode_bonding_curve(data_b64: str) -> dict[str, Any]:
         raise ValueError(f"bonding curve account too short: {len(raw)} bytes")
     v_tok, v_sol, r_tok, r_sol, supply = struct.unpack_from("<QQQQQ", raw, 8)
     complete = bool(raw[48])
-    price = (v_sol / 1e9) / (v_tok / 10**TOKEN_DECIMALS) if v_tok > 0 else None
+    # None means the account is too short to carry the field, not "no".
+    is_mayhem = bool(raw[CURVE_MAYHEM_OFFSET]) if len(raw) > CURVE_MAYHEM_OFFSET else None
+    quote_mint = None
+    if len(raw) >= CURVE_QUOTE_MINT_OFFSET + 32:
+        q = raw[CURVE_QUOTE_MINT_OFFSET:CURVE_QUOTE_MINT_OFFSET + 32]
+        quote_mint = QUOTE_SOL if q == bytes(32) else base58.b58encode(q).decode()
+    sol_quoted = quote_mint in (None, QUOTE_SOL)
+    price = (v_sol / 1e9) / (v_tok / 10**TOKEN_DECIMALS) if (v_tok > 0 and sol_quoted) else None
     mcap = price * (supply / 10**TOKEN_DECIMALS) if (price is not None and supply) else None
     return {
         "v_tokens_raw": v_tok,
@@ -242,6 +259,8 @@ def decode_bonding_curve(data_b64: str) -> dict[str, Any]:
         "complete": complete,
         "price_sol_per_token": price,
         "mcap_sol": mcap,
+        "is_mayhem": is_mayhem,
+        "quote_mint": quote_mint,
     }
 
 
@@ -324,6 +343,7 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
             emit("path_fetch_error", err=str(e), n=len(keys))
             accounts = None
         if accounts is not None:
+            kinds: dict[str, tuple[str, bool | None]] = {}
             for (c, cp), acct in zip(work, accounts):
                 row: dict[str, Any] = {
                     "decision_id": c["decision_id"], "checkpoint_s": cp, "observed_at": observed_at,
@@ -341,11 +361,19 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
                             "price_sol_per_token": dec["price_sol_per_token"], "mcap_sol": dec["mcap_sol"],
                             "complete": 1 if dec["complete"] else 0,
                         })
+                        # Quote mint and Mayhem flag are fixed at creation: record them once.
+                        if c.get("curve_quote") is None and dec["quote_mint"] is not None:
+                            kinds[c["decision_id"]] = (dec["quote_mint"], dec["is_mayhem"])
                     except Exception as e:
                         row["status"] = "error"; row["error"] = str(e)[:200]
                 try:
                     db.insert_path_point(row)
                     stats["written"] += 1
+                except Exception:
+                    stats["errors"] += 1
+            if kinds:
+                try:
+                    db.set_curve_kinds(kinds)
                 except Exception:
                     stats["errors"] += 1
     if finished:
@@ -390,18 +418,68 @@ RATIO_BUCKETS = (("ge_1_5x", 1.5), ("ge_2x", 2.0), ("ge_2_35x", 2.35))
 DRAWDOWN_BUCKETS = (("le_0_824x", 0.824), ("le_0_5x", 0.5), ("le_0_2x", 0.2))
 
 
+# The kinds of bonding curve a pump.fun token can trade on, read from its curve
+# account (see decode_bonding_curve). Only "sol" is the ordinary market.
+CURVE_KINDS = ("sol", "mayhem", "other_quote")
+
+
+def curve_kind(quote_mint: str | None, is_mayhem: int | bool | None) -> str:
+    """
+    "sol": an ordinary SOL-quoted curve. "mayhem": SOL-quoted with Mayhem mode on,
+    so an AI agent trades the token for its first 24 hours - real prices from a
+    different market. "other_quote": quoted in another asset, whose reserves hold
+    no SOL price. Untagged (None) counts as "sol": scripts/backfill_curve_kind.py
+    tags history, and the path logger tags each new token on its first read.
+    Mirrors database.CURVE_KIND_SQL.
+    """
+    if quote_mint not in (None, QUOTE_SOL):
+        return "other_quote"
+    return "mayhem" if is_mayhem else "sol"
+
+
 def summarize(since_hours: float | None = None) -> dict[str, Any]:
     """
     For every candidate with a checkpoint-0 price, the ratio price(t)/price(0)
     at each later checkpoint, bucketed. 2.35x and 0.824x are the mid-price
     moves the current TP/SL actually require after the 15% slippage haircut
     (see review/agents/03-quant.md F2). Also counts of decisions by kind.
+
+    by_checkpoint covers ordinary SOL curves only. Mayhem-mode curves are
+    reported beside it, and curves quoted in another asset are left out.
     """
     since = _iso(_utcnow() - timedelta(hours=since_hours)) if since_hours else None
     rows = db.get_path_matrix(since=since)
-    by_id: dict[str, dict[int, dict]] = {}
+    by_kind: dict[str, dict[str, dict[int, dict]]] = {k: {} for k in CURVE_KINDS}
     for r in rows:
-        by_id.setdefault(r["decision_id"], {})[int(r["checkpoint_s"])] = r
+        kind = curve_kind(r.get("curve_quote"), r.get("curve_mayhem"))
+        by_kind[kind].setdefault(r["decision_id"], {})[int(r["checkpoint_s"])] = r
+
+    def with_t0(by_id: dict[str, dict[int, dict]]) -> int:
+        return sum(1 for cps in by_id.values() if (cps.get(0) or {}).get("price_sol_per_token"))
+
+    return {
+        "since": since,
+        "candidates_with_t0": with_t0(by_kind["sol"]),
+        "checkpoints_s": checkpoints(),
+        "by_checkpoint": _checkpoint_table(by_kind["sol"]),
+        "by_checkpoint_mayhem": _checkpoint_table(by_kind["mayhem"]),
+        "curve_kinds": {k: with_t0(v) for k, v in by_kind.items()},
+        "decisions": db.count_decisions_by("decision", since=since),
+        "block_reasons": db.count_decisions_by("block_reason", since=since),
+        "sources": db.count_decisions_by("source", since=since),
+        # The feed is not one launchpad. bonk launches arrive with no
+        # bonding_curve key, so nothing ever prices them; counting them beside
+        # pump.fun overstates how much of this window is actually measurable.
+        "by_pool": db.get_decision_counts_by_pool(since=since),
+        "note": "ratio = curve price at checkpoint / curve price at the newToken message. "
+                "2.35x and 0.824x are what the default TP/SL need after the 15% slippage haircut. "
+                "by_checkpoint is ordinary SOL curves; Mayhem-mode curves are by_checkpoint_mayhem; "
+                "curves quoted in another asset (PUMP, USDC, tokenized stocks) are excluded.",
+    }
+
+
+def _checkpoint_table(by_id: dict[str, dict[int, dict]]) -> dict[str, dict[str, Any]]:
+    """Per checkpoint: price(t)/price(0) bucketed, over candidates with a launch price."""
     per_cp: dict[int, dict[str, Any]] = {}
     for cps in by_id.values():
         p0 = (cps.get(0) or {}).get("price_sol_per_token")
@@ -442,21 +520,7 @@ def summarize(since_hours: float | None = None) -> dict[str, Any]:
             **{f"pct_{k}": pct(agg[k]) for k, _ in DRAWDOWN_BUCKETS},
             "ratio_p10": q(0.10), "ratio_median": q(0.50), "ratio_p90": q(0.90),
         }
-    return {
-        "since": since,
-        "candidates_with_t0": sum(1 for cps in by_id.values() if (cps.get(0) or {}).get("price_sol_per_token")),
-        "checkpoints_s": checkpoints(),
-        "by_checkpoint": out_cp,
-        "decisions": db.count_decisions_by("decision", since=since),
-        "block_reasons": db.count_decisions_by("block_reason", since=since),
-        "sources": db.count_decisions_by("source", since=since),
-        # The feed is not one launchpad. bonk launches arrive with no
-        # bonding_curve key, so nothing ever prices them; counting them beside
-        # pump.fun overstates how much of this window is actually measurable.
-        "by_pool": db.get_decision_counts_by_pool(since=since),
-        "note": "ratio = curve price at checkpoint / curve price at the newToken message. "
-                "2.35x and 0.824x are what the default TP/SL need after the 15% slippage haircut.",
-    }
+    return out_cp
 
 
 # Fields worth splitting outcomes by. Short names for the CLI; the value is the
@@ -497,7 +561,7 @@ def _quantile(sorted_vals: list[float], q: float) -> float:
 
 
 def breakdown(field: str, *, checkpoint_s: int = 3600, buckets: int = 5,
-              since_hours: float | None = None, pool: str = "pump") -> dict[str, Any]:
+              since_hours: float | None = None, pool: str = "pump", kind: str = "sol") -> dict[str, Any]:
     """
     Split outcomes by an entry feature: does knowing this before the buy tell
     you anything about what happens after it?
@@ -507,6 +571,9 @@ def breakdown(field: str, *, checkpoint_s: int = 3600, buckets: int = 5,
     outcome, and the two rates the default exit rule actually turns on.
     A feature with lift moves those numbers monotonically across buckets;
     a feature without lift returns the base rate five times.
+
+    kind picks one kind of curve (see curve_kind); "" mixes them, which blends
+    three different markets into one baseline.
     """
     col = BREAKDOWN_FIELDS.get(field, field)
     if (col not in db.OUTCOME_FEATURE_COLUMNS
@@ -515,7 +582,7 @@ def breakdown(field: str, *, checkpoint_s: int = 3600, buckets: int = 5,
         raise ValueError(f"unknown field {field!r}; try one of: "
                          + ", ".join(list(BREAKDOWN_FIELDS) + sorted(DERIVED_FIELDS)))
     since = _iso(_utcnow() - timedelta(hours=since_hours)) if since_hours else None
-    rows = db.get_outcome_features(checkpoint_s=checkpoint_s, since=since, pool=pool)
+    rows = db.get_outcome_features(checkpoint_s=checkpoint_s, since=since, pool=pool, kind=kind)
     if col in DERIVED_FIELDS:
         _creator_nth(rows)
 
@@ -560,7 +627,7 @@ def breakdown(field: str, *, checkpoint_s: int = 3600, buckets: int = 5,
 
     all_out = sorted(o for _, o in pairs)
     return {
-        "field": field, "column": col, "checkpoint_s": checkpoint_s, "pool": pool,
+        "field": field, "column": col, "checkpoint_s": checkpoint_s, "pool": pool, "kind": kind,
         "n": len(pairs), "n_rows_available": len(rows),
         "baseline": {
             "ratio_median": round(_quantile(all_out, 0.5), 6) if all_out else None,
@@ -575,7 +642,8 @@ def breakdown(field: str, *, checkpoint_s: int = 3600, buckets: int = 5,
 
 def _print_breakdown(b: dict[str, Any]) -> None:
     base = b["baseline"]
-    print(f"{b['field']}  ({b['column']})   pool={b['pool']}  at +{b['checkpoint_s']}s   n={b['n']}")
+    print(f"{b['field']}  ({b['column']})   pool={b['pool']}  kind={b['kind'] or 'all'}  "
+          f"at +{b['checkpoint_s']}s   n={b['n']}")
     print(f"  baseline: median {base['ratio_median']}  >=2.35x {base['pct_ge_2_35x']}%  "
           f"<=0.824x {base['pct_le_0_824x']}%")
     print()
@@ -600,11 +668,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="checkpoint to measure the outcome at (default 3600)")
     ap.add_argument("--buckets", type=int, default=5, help="how many equal-count buckets (default 5)")
     ap.add_argument("--pool", default="pump", help="launchpad to include (default pump; '' for all)")
+    ap.add_argument("--kind", default="sol", choices=["sol", "mayhem", "other_quote", ""],
+                    help="curve kind for --by: sol (ordinary, default), mayhem, other_quote, '' for all")
     ap.add_argument("--json", action="store_true", help="print --by output as JSON")
     args = ap.parse_args(argv)
     if args.by:
         b = breakdown(args.by, checkpoint_s=args.at, buckets=args.buckets,
-                      since_hours=args.hours, pool=args.pool)
+                      since_hours=args.hours, pool=args.pool, kind=args.kind)
         if args.json:
             print(json.dumps(b, indent=2))
         else:

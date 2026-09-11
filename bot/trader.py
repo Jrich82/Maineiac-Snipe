@@ -200,7 +200,9 @@ async def _curve_price(bonding_curve: str) -> float | None:
     if not acct or not acct.get("data"):
         return None
     dec = journal.decode_bonding_curve(acct["data"][0])
-    if dec["complete"] or not dec["v_tokens_raw"]:
+    # A curve quoted in another asset (PUMP, USDC, ...) holds no SOL price in its
+    # reserves; None sends the caller on to Jupiter, which quotes in SOL.
+    if dec["complete"] or not dec["v_tokens_raw"] or dec["quote_mint"] not in (None, journal.QUOTE_SOL):
         return None
     return (dec["v_sol_lamports"] / 1e9) / dec["v_tokens_raw"]
 

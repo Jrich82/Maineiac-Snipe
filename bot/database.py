@@ -274,6 +274,9 @@ def init_db():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_decisions_seen ON decisions(seen_at)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_decisions_mint ON decisions(mint)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_decisions_path ON decisions(track_path, path_done)")
+    # The kind of curve the token trades on, read from its curve account by the
+    # path logger (bot.journal.decode_bonding_curve). NULL = not read yet.
+    _ensure_columns(cursor, "decisions", {"curve_quote": "TEXT", "curve_mayhem": "INTEGER"})
 
     # Forward price path: one row per (candidate, checkpoint), read from the
     # bonding-curve account. checkpoint_s = 0 is the PumpPortal message itself.
@@ -573,9 +576,19 @@ OUTCOME_FEATURE_COLUMNS = (
 # Joined in from token_metadata rather than stored on the decision.
 OUTCOME_METADATA_COLUMNS = ("socials", "has_twitter", "has_telegram", "has_website")
 
+# decisions.curve_quote for an ordinary SOL-quoted curve.
+QUOTE_SOL = "SOL"
+# One WHERE fragment per curve kind. Mirrors bot.journal.curve_kind, which
+# explains the kinds; untagged rows count as "sol" there and here.
+CURVE_KIND_SQL = {
+    "sol": "(d.curve_quote IS NULL OR d.curve_quote = 'SOL') AND COALESCE(d.curve_mayhem, 0) = 0",
+    "mayhem": "(d.curve_quote IS NULL OR d.curve_quote = 'SOL') AND d.curve_mayhem = 1",
+    "other_quote": "d.curve_quote IS NOT NULL AND d.curve_quote != 'SOL'",
+}
+
 
 def get_outcome_features(checkpoint_s: int = 3600, since: str | None = None,
-                         pool: str = "pump", limit: int = 5_000_000) -> list[dict]:
+                         pool: str = "pump", limit: int = 5_000_000, kind: str = "sol") -> list[dict]:
     """
     One row per tracked candidate that has both a launch price and a price at
     `checkpoint_s`: its entry features and the ratio between the two.
@@ -597,6 +610,8 @@ def get_outcome_features(checkpoint_s: int = 3600, since: str | None = None,
     params: list = [checkpoint_s]
     if pool:
         sql += " AND d.pool = ?"; params.append(pool)
+    if kind:
+        sql += " AND " + CURVE_KIND_SQL[kind]
     if since:
         sql += " AND d.seen_at >= ?"; params.append(since)
     sql += " ORDER BY d.seen_at LIMIT ?"; params.append(limit)
@@ -1050,7 +1065,7 @@ def get_open_path_candidates(limit: int = 500) -> list[dict]:
     """Candidates still being tracked, with the checkpoints already recorded."""
     conn = _get_connection()
     rows = conn.execute(
-        """SELECT decision_id, mint, bonding_curve, seen_at FROM decisions
+        """SELECT decision_id, mint, bonding_curve, seen_at, curve_quote FROM decisions
            WHERE track_path = 1 AND path_done = 0 AND bonding_curve != ''
            ORDER BY seen_at ASC LIMIT ?""",
         (int(limit),),
@@ -1082,12 +1097,41 @@ def mark_path_done(decision_ids: list[str]) -> None:
     conn.close()
 
 
+def set_curve_kinds(kinds: dict[str, tuple[str, bool | None]]) -> None:
+    """Tag decisions with {decision_id: (quote_mint, is_mayhem)}. Fills only untagged rows."""
+    if not kinds:
+        return
+    conn = _get_connection()
+    conn.executemany(
+        "UPDATE decisions SET curve_quote = ?, curve_mayhem = ? WHERE decision_id = ? AND curve_quote IS NULL",
+        [(q, None if m is None else int(bool(m)), did) for did, (q, m) in kinds.items()],
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_untagged_curves(limit: int = 1_000_000) -> list[dict]:
+    """Untagged decisions whose curve account was read at least once (see scripts/backfill_curve_kind.py)."""
+    conn = _get_connection()
+    rows = conn.execute(
+        """SELECT d.decision_id, d.bonding_curve FROM decisions d
+           WHERE d.curve_quote IS NULL AND d.bonding_curve != ''
+             AND EXISTS (SELECT 1 FROM candidate_path p WHERE p.decision_id = d.decision_id
+                         AND p.checkpoint_s > 0 AND p.status IN ('ok', 'complete'))
+           LIMIT ?""",
+        (int(limit),),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
 def get_path_matrix(since: str | None = None, limit: int = 20000) -> list[dict]:
     """Rows of (decision_id, checkpoint_s, status, price, complete) for analysis."""
     conn = _get_connection()
     sql = """SELECT p.decision_id, p.checkpoint_s, p.status, p.price_sol_per_token, p.complete,
                     p.v_sol_lamports, p.v_tokens_raw, p.observed_at,
-                    d.decision, d.source, d.seen_at, d.mint, d.symbol, d.dev_buy_pct_of_curve
+                    d.decision, d.source, d.seen_at, d.mint, d.symbol, d.dev_buy_pct_of_curve,
+                    d.curve_quote, d.curve_mayhem
              FROM candidate_path p JOIN decisions d ON d.decision_id = p.decision_id"""
     args: list = []
     if since:
