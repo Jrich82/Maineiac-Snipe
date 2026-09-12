@@ -58,11 +58,12 @@ class TestBreakdown(unittest.TestCase):
         conn.execute(
             "INSERT INTO decisions (decision_id, seen_at, source, mint, symbol, mode, "
             "filter_score, score, gate, reasons, decision, block_reason, pool, "
-            "bonding_curve, dev_buy_pct_of_curve, market_cap_sol, initial_buy, v_sol, curve_pct_est) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "bonding_curve, dev_buy_pct_of_curve, market_cap_sol, initial_buy, v_sol, curve_pct_est, "
+            "curve_quote, curve_mayhem) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (did, "2026-09-08T00:00:00", "pump.fun", "M" + did[:8], "T", "paper",
              10, 10, 65, "[]", "SKIP_AUTO_OFF", "AUTO_SNIPE=false", pool,
-             ("C" + did[:8]) if pool == "pump" else "", dev_buy, 30.0, 1e6, 30.0, 1.0))
+             ("C" + did[:8]) if pool == "pump" else "", dev_buy, 30.0, 1e6, 30.0, 1.0, "SOL", 0))
         for cp, price in ((0, 1.0), (3600, ratio)):
             conn.execute(
                 "INSERT INTO candidate_path (decision_id, checkpoint_s, observed_at, status, "
@@ -76,11 +77,16 @@ class TestBreakdown(unittest.TestCase):
         self._candidate(dev_buy=1.0, ratio=1.0)
         mayhem = self._candidate(dev_buy=2.0, ratio=3.0)
         other = self._candidate(dev_buy=3.0, ratio=0.1)
-        db.set_curve_kinds({mayhem: ("SOL", True), other: ("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", False)})
+        conn = db._get_connection()
+        conn.execute("UPDATE decisions SET curve_mayhem = 1 WHERE decision_id = ?", (mayhem,))
+        conn.execute("UPDATE decisions SET curve_quote = ? WHERE decision_id = ?",
+                     ("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", other))
+        conn.commit(); conn.close()
         self.assertEqual(journal.breakdown("dev_buy")["n"], 1)
         self.assertEqual(journal.breakdown("dev_buy", kind="mayhem")["n"], 1)
         self.assertEqual(journal.breakdown("dev_buy", kind="other_quote")["n"], 1)
         self.assertEqual(journal.breakdown("dev_buy", kind="")["n"], 3)
+        self.assertEqual(journal.breakdown("dev_buy", kind="unknown")["n"], 0)
 
     def test_monotonic_feature_shows_lift(self):
         """A feature that predicts should move the median across buckets."""
@@ -193,11 +199,12 @@ class TestCreatorHistory(unittest.TestCase):
         conn.execute(
             "INSERT INTO decisions (decision_id, seen_at, source, mint, symbol, mode, "
             "filter_score, score, gate, reasons, decision, block_reason, pool, bonding_curve, "
-            "trader_public_key, dev_buy_pct_of_curve, market_cap_sol, initial_buy, v_sol, curve_pct_est) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "trader_public_key, dev_buy_pct_of_curve, market_cap_sol, initial_buy, v_sol, curve_pct_est, "
+            "curve_quote, curve_mayhem) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (did, when, "pump.fun", "M" + did[:8], "T", "paper", 10, 10, 65, "[]",
              "SKIP_AUTO_OFF", "AUTO_SNIPE=false", "pump", "C" + did[:8], dev,
-             1.0, 30.0, 1e6, 30.0, 1.0))
+             1.0, 30.0, 1e6, 30.0, 1.0, "SOL", 0))
         for cp, price in ((0, 1.0), (3600, ratio)):
             conn.execute(
                 "INSERT INTO candidate_path (decision_id, checkpoint_s, observed_at, status, "

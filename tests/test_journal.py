@@ -28,16 +28,20 @@ os.environ["PAPER_MODE"] = "true"
 os.environ["CONFIRM_LIVE"] = ""
 
 
-def _curve_bytes(v_tok: int, v_sol: int, r_tok: int = 0, r_sol: int = 0, supply: int = 10**15, complete: bool = False) -> str:
-    raw = bytes(8) + struct.pack("<QQQQQ", v_tok, v_sol, r_tok, r_sol, supply) + bytes([1 if complete else 0]) + bytes(32)
-    return base64.b64encode(raw).decode()
+CURVE_DISCRIMINATOR = bytes.fromhex("17b7f83760d8ac60")
 
 
-def _curve_account(v_tok: int, v_sol: int, *, mayhem: bool = False, quote: bytes = bytes(32), length: int = 151) -> str:
-    """A current-layout curve account: is_mayhem_mode @81, quote mint @83 (zeros = SOL)."""
+def _curve_account(v_tok: int, v_sol: int, *, r_tok: int = 0, r_sol: int = 0, supply: int = 10**15,
+                   complete: bool = False, mayhem: bool = False, cashback: bool = False,
+                   quote: bytes = bytes(32), length: int = 151) -> str:
+    """A current-layout curve account: complete @48, is_mayhem_mode @81,
+    is_cashback_coin @82, quote mint @83 (zeros = SOL)."""
     raw = bytearray(length)
-    struct.pack_into("<QQQQQ", raw, 8, v_tok, v_sol, 0, 0, 10**15)
+    raw[0:8] = CURVE_DISCRIMINATOR
+    struct.pack_into("<QQQQQ", raw, 8, v_tok, v_sol, r_tok, r_sol, supply)
+    raw[48] = 1 if complete else 0
     raw[81] = 1 if mayhem else 0
+    raw[82] = 1 if cashback else 0
     raw[83:115] = quote
     return base64.b64encode(bytes(raw)).decode()
 
@@ -78,13 +82,13 @@ class TestDecodeBondingCurve(unittest.TestCase):
         # 1,073,000,000 tokens (6 dec) vs 30 SOL virtual reserves → ~2.796e-8 SOL/token
         v_tok = 1_073_000_000 * 10**6
         v_sol = 30 * 10**9
-        d = decode_bonding_curve(_curve_bytes(v_tok, v_sol, supply=10**9 * 10**6))
+        d = decode_bonding_curve(_curve_account(v_tok, v_sol, supply=10**9 * 10**6))
         self.assertEqual(d["v_tokens_raw"], v_tok)
         self.assertEqual(d["v_sol_lamports"], v_sol)
         self.assertFalse(d["complete"])
         self.assertAlmostEqual(d["price_sol_per_token"], 30 / 1_073_000_000, places=15)
         self.assertAlmostEqual(d["mcap_sol"], 30 / 1.073, places=6)  # 1B supply
-        d2 = decode_bonding_curve(_curve_bytes(v_tok, v_sol, complete=True))
+        d2 = decode_bonding_curve(_curve_account(v_tok, v_sol, complete=True))
         self.assertTrue(d2["complete"])
 
     def test_reads_mayhem_flag_and_sol_quote(self):
@@ -104,19 +108,39 @@ class TestDecodeBondingCurve(unittest.TestCase):
         self.assertIsNone(d["price_sol_per_token"])
         self.assertIsNone(d["mcap_sol"])
 
-    def test_short_account_leaves_the_kind_unknown(self):
+    def test_rejects_an_account_that_is_not_a_curve(self):
         from bot.journal import decode_bonding_curve
-        d = decode_bonding_curve(_curve_bytes(1_073_000_000 * 10**6, 30 * 10**9))
-        self.assertIsNone(d["is_mayhem"])
-        self.assertIsNone(d["quote_mint"])
-        self.assertIsNotNone(d["price_sol_per_token"])
+        foreign = bytearray(base64.b64decode(_curve_account(1, 1)))
+        foreign[0:8] = bytes(8)          # e.g. a UserVolumeAccumulator the feed sent as a curve
+        with self.assertRaises(ValueError):
+            decode_bonding_curve(base64.b64encode(bytes(foreign)).decode())
+
+    def test_reads_the_cashback_flag(self):
+        from bot.journal import decode_bonding_curve
+        self.assertTrue(decode_bonding_curve(_curve_account(1, 1, cashback=True))["is_cashback"])
+        self.assertFalse(decode_bonding_curve(_curve_account(1, 1))["is_cashback"])
+
+    def test_graduation_prices_at_the_final_curve_price(self):
+        from bot.journal import GRADUATION_PRICE_SOL_PER_TOKEN, decode_bonding_curve
+        # A completed curve is zeroed, so the price cannot be read from reserves
+        d = decode_bonding_curve(_curve_account(0, 0, complete=True))
+        self.assertEqual(d["price_sol_per_token"], GRADUATION_PRICE_SOL_PER_TOKEN)
+        # Mayhem starts from different reserves, so the constant does not apply
+        self.assertIsNone(decode_bonding_curve(_curve_account(0, 0, complete=True, mayhem=True))["price_sol_per_token"])
 
     def test_curve_kind(self):
         from bot.journal import curve_kind
         self.assertEqual(curve_kind("SOL", 0), "sol")
-        self.assertEqual(curve_kind(None, None), "sol")
+        self.assertEqual(curve_kind(None, None), "unknown")
         self.assertEqual(curve_kind("SOL", 1), "mayhem")
         self.assertEqual(curve_kind(USDC, 1), "other_quote")
+
+    def test_curve_address_is_derived_from_the_mint(self):
+        from bot.journal import curve_address
+        a = curve_address("DrmeHpYSqMSMqo5tF1hVu7mQwhYfqYwdubtY3aZcpump")
+        self.assertTrue(a and len(a) >= 32)
+        self.assertEqual(a, curve_address("DrmeHpYSqMSMqo5tF1hVu7mQwhYfqYwdubtY3aZcpump"))
+        self.assertIsNone(curve_address("not-a-pubkey"))
 
     def test_rejects_short_buffer(self):
         from bot.journal import decode_bonding_curve
@@ -208,7 +232,7 @@ class TestPathScheduler(JournalBase):
         conn.commit(); conn.close()
 
         # Price doubled: same tokens, twice the SOL
-        acct = {"data": [_curve_bytes(1_073_000_000 * 10**6, 60 * 10**9), "base64"]}
+        acct = {"data": [_curve_account(1_073_000_000 * 10**6, 60 * 10**9), "base64"]}
         with mock.patch.object(self.journal, "fetch_accounts", mock.AsyncMock(return_value=[acct])) as fa:
             st = asyncio.run(self.journal.path_tick())
         fa.assert_awaited_once()
@@ -255,6 +279,24 @@ class TestPathScheduler(JournalBase):
         self.db.set_curve_kinds({did: (USDC, False)})
         row = self.db.get_decision(did)
         self.assertEqual((row["curve_quote"], row["curve_mayhem"]), ("SOL", 1))
+
+    def test_path_tick_rejects_an_account_owned_by_another_program(self):
+        msg = {"mint": "MintO", "bondingCurveKey": "CurveO", "vTokensInBondingCurve": 1_073_000_000.0,
+               "vSolInBondingCurve": 30.0, "marketCapSol": 28.0, "solAmount": 0, "initialBuy": 0}
+        token = {"address": "MintO", "symbol": "O", "source": "pump.fun", "score": 10}
+        did = self.journal.record_candidate(token, decision="SKIP_AUTO_OFF", gate=65, raw=msg)
+        conn = self.db._get_connection()
+        conn.execute("UPDATE decisions SET seen_at = ? WHERE decision_id = ?",
+                     ((datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=40)).isoformat(), did))
+        conn.commit(); conn.close()
+        acct = {"owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                "data": [_curve_account(1_073_000_000 * 10**6, 30 * 10**9), "base64"]}
+        with mock.patch.object(self.journal, "fetch_accounts", mock.AsyncMock(return_value=[acct])):
+            asyncio.run(self.journal.path_tick())
+        point = {p["checkpoint_s"]: p for p in self.db.get_path(did)}[30]
+        self.assertEqual(point["status"], "error")
+        self.assertIn("pump program", point["error"])
+        self.assertIsNone(self.db.get_decision(did)["curve_quote"])
 
 
 class TestScannerHook(JournalBase):
@@ -333,10 +375,25 @@ class TestCurveKinds(JournalBase):
                                        "status": "ok", "price_sol_per_token": p0 * 3, "complete": 0})
             self.db.set_curve_kinds({did: kind})
         s = self.journal.summarize()
-        self.assertEqual(s["curve_kinds"], {"sol": 1, "mayhem": 1, "other_quote": 1})
+        self.assertEqual(s["curve_kinds"], {"sol": 1, "mayhem": 1, "other_quote": 1, "unknown": 0})
         self.assertEqual(s["candidates_with_t0"], 1)
         self.assertEqual(s["by_checkpoint"]["30"]["n"], 1)
         self.assertEqual(s["by_checkpoint_mayhem"]["30"]["n"], 1)
+
+    def test_a_launch_that_graduated_before_its_first_reading_is_counted_apart(self):
+        from bot.journal import GRADUATION_PRICE_SOL_PER_TOKEN
+        msg = {"mint": "MintG", "bondingCurveKey": "CurveG", "vTokensInBondingCurve": 1_073_000_000.0,
+               "vSolInBondingCurve": 30.0, "marketCapSol": 28.0, "solAmount": 0, "initialBuy": 0}
+        token = {"address": "MintG", "symbol": "G", "source": "pump.fun", "score": 10}
+        did = self.journal.record_candidate(token, decision="SKIP_AUTO_OFF", gate=65, raw=msg)
+        self.db.insert_path_point({"decision_id": did, "checkpoint_s": 30, "observed_at": "2026-09-11T00:00:30",
+                                   "status": "complete", "price_sol_per_token": GRADUATION_PRICE_SOL_PER_TOKEN,
+                                   "complete": 1})
+        self.db.set_curve_kinds({did: ("SOL", False)})
+        s = self.journal.summarize()
+        self.assertEqual(s["instant_graduations"]["sol"], 1)
+        self.assertEqual(s["candidates_with_t0"], 0)
+        self.assertEqual(s["by_checkpoint"], {})
 
     def test_trader_takes_no_curve_price_from_another_quote_asset(self):
         import base58

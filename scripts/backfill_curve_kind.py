@@ -52,10 +52,18 @@ async def _fetch(keys: list[str], client: httpx.AsyncClient, attempts: int = 6) 
 async def run(limit: int, pace: float) -> int:
     rows = db.get_untagged_curves(limit=limit)
     by_curve: dict[str, list[str]] = {}
+    derived_pairs: list[tuple[str, str]] = []
     for r in rows:
-        by_curve.setdefault(r["bonding_curve"], []).append(r["decision_id"])
+        # The feed sent the wrong account for about 12% of launches, so prefer the
+        # curve derived from the mint and record that we moved the row onto it.
+        key = journal.curve_address(r["mint"] or "") or r["bonding_curve"]
+        if key != r["bonding_curve"]:
+            derived_pairs.append((key, r["decision_id"]))
+        by_curve.setdefault(key, []).append(r["decision_id"])
+    db.set_derived_curves(derived_pairs)
     curves = list(by_curve)
-    print(f"{len(rows)} untagged decisions on {len(curves)} curves")
+    print(f"{len(rows)} untagged decisions on {len(curves)} curves "
+          f"({len(derived_pairs)} moved onto the curve derived from their mint)")
 
     counts = {k: 0 for k in journal.CURVE_KINDS} | {"unreadable": 0}
     async with httpx.AsyncClient(timeout=20.0) as client:

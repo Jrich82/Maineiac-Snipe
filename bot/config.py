@@ -213,8 +213,15 @@ LEARNING_INCLUDE_SIM = os.getenv("LEARNING_INCLUDE_SIM", "false").lower() == "tr
 
 # Exit-rule sweep over journaled paths (bot/sweep.py). Curve fills use the
 # pump.fun fee and a per-leg tx cost; both are assumptions, both are printed.
-PUMP_FEE_BPS = int(os.getenv("PUMP_FEE_BPS", "100"))
+# 1.25% on the curve: 95 bps protocol + 30 bps creator, read from the on-chain
+# FeeConfig account and confirmed at pump.fun/docs/fees. It was 100 bps until
+# the 2025-09 dynamic-fee change.
+PUMP_FEE_BPS = int(os.getenv("PUMP_FEE_BPS", "125"))
 SWEEP_TX_COST_SOL = float(os.getenv("SWEEP_TX_COST_SOL", "0.000055"))
+# A transaction that has to compete to land pays a tip as well, and the buy has
+# to create a token account whose rent it does not get back here.
+SWEEP_TIP_SOL = float(os.getenv("SWEEP_TIP_SOL", "0.001"))
+SWEEP_TOKEN_ACCOUNT_RENT_SOL = float(os.getenv("SWEEP_TOKEN_ACCOUNT_RENT_SOL", "0.00203928"))
 
 # Periodic Telegram learning digest (reuses TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)
 LEARNING_DIGEST_ENABLED = os.getenv("LEARNING_DIGEST_ENABLED", "true").lower() == "true"

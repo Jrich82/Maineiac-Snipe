@@ -52,12 +52,17 @@ LAMPORTS = 1_000_000_000
 # ── Curve math ──────────────────────────────────────────────────────────────
 
 def _fee_bps() -> int:
-    return int(getattr(cfg, "PUMP_FEE_BPS", 100))  # pump.fun charges 1% on buys and sells
+    return int(getattr(cfg, "PUMP_FEE_BPS", 125))  # 0.95% protocol + 0.30% creator
 
 
 def _tx_cost_sol() -> float:
-    # base fee + the fixed priority fee the bot sends (50,000 lamports) per leg
-    return float(getattr(cfg, "SWEEP_TX_COST_SOL", 0.000055))
+    # base fee + the fixed priority fee the bot sends (50,000 lamports) + a tip, per leg
+    return float(getattr(cfg, "SWEEP_TX_COST_SOL", 0.000055)) + float(getattr(cfg, "SWEEP_TIP_SOL", 0.001))
+
+
+def _rent_sol() -> float:
+    # the buy has to create a token account; its rent is not recovered here
+    return float(getattr(cfg, "SWEEP_TOKEN_ACCOUNT_RENT_SOL", 0.00203928))
 
 
 def curve_buy(v_sol: int, v_tok: int, sol_in: float) -> tuple[int, int, int]:
@@ -183,7 +188,11 @@ def simulate(path: Path, rule: Rule, size_sol: float, entry_cp: int) -> dict | N
     if tokens <= 0:
         return None
     entry_mid = (v_sol / LAMPORTS) / v_tok  # SOL per raw unit before our buy
-    cost = size_sol + _tx_cost_sol()
+    # What our own buy put into the curve and took out of it. The journal's later
+    # reserves are the market without us, so fold these back in before selling —
+    # otherwise the sell pays the price impact our buy already paid.
+    lam_added, tok_taken = v_sol_after - v_sol, v_tok - v_tok_after
+    cost = size_sol + _tx_cost_sol() + _rent_sol()
     remaining = tokens
     realized = 0.0
     high = entry_mid
@@ -192,6 +201,14 @@ def simulate(path: Path, rule: Rule, size_sol: float, entry_cp: int) -> dict | N
 
     for pt in later:
         cp = int(pt["checkpoint_s"])
+        if pt["status"] == "complete" and pt.get("price_sol_per_token"):
+            # Graduated to PumpSwap: the curve stops here, at its final price. What
+            # the token does after migration is not tracked, so this is the exit.
+            gross = (remaining / 10**TOKEN_DECIMALS) * float(pt["price_sol_per_token"])
+            realized += gross * (10_000 - _fee_bps()) / 10_000 - _tx_cost_sol()
+            remaining = 0
+            exit_reason, exit_cp = "GRADUATED", cp
+            break
         if pt["status"] == "missing" or not pt.get("v_sol_lamports") or not pt.get("v_tokens_raw"):
             # curve gone: treat as total loss of what is still held
             exit_reason, exit_cp = "MISSING", cp
@@ -208,7 +225,7 @@ def simulate(path: Path, rule: Rule, size_sol: float, entry_cp: int) -> dict | N
             n = int(remaining * frac)
             if n <= 0:
                 return
-            sol_out, _, _ = curve_sell(ps, ptk, n)
+            sol_out, _, _ = curve_sell(ps + lam_added, ptk - tok_taken, n)
             realized += sol_out - _tx_cost_sol()
             remaining -= n
 
@@ -228,7 +245,8 @@ def simulate(path: Path, rule: Rule, size_sol: float, entry_cp: int) -> dict | N
         # Still holding at the last checkpoint: mark at the last usable curve state
         last = next((pt for pt in reversed(later) if pt.get("v_sol_lamports") and pt.get("v_tokens_raw")), None)
         if last is not None:
-            sol_out, _, _ = curve_sell(int(last["v_sol_lamports"]), int(last["v_tokens_raw"]), remaining)
+            sol_out, _, _ = curve_sell(int(last["v_sol_lamports"]) + lam_added,
+                                       int(last["v_tokens_raw"]) - tok_taken, remaining)
             realized += sol_out - _tx_cost_sol()
             exit_reason = exit_reason or "END"
             exit_cp = exit_cp or int(last["checkpoint_s"])
@@ -286,12 +304,13 @@ def run(size_sol: float | None = None, since_hours: float | None = None, entry_c
     return {
         "kind": kind,
         "paths_total": len(paths), "paths_usable": len(usable), "size_sol": size, "entry_checkpoint_s": entry_cp,
-        "fee_bps": _fee_bps(), "tx_cost_sol_per_leg": _tx_cost_sol(),
+        "fee_bps": _fee_bps(), "tx_cost_sol_per_leg": _tx_cost_sol(), "token_account_rent_sol": _rent_sol(),
         "assumptions": [
             "entry at the first checkpoint >= entry_checkpoint_s using constant-product curve math (impact + fee)",
+            "our own buy is folded into the reserves before selling, so its impact is charged once",
             "rules evaluated only at journal checkpoints; intra-checkpoint TP/SL hits are missed",
             "status=missing checkpoint counts as total loss of what is still held",
-            "graduated (complete) curves keep their last curve price; post-graduation not tracked",
+            "a graduation exits at the final curve price; what happens after migration is not tracked",
             "ranked by median then p10 PnL; ignore the mean",
         ],
         "rules": table,

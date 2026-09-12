@@ -101,8 +101,11 @@ class TestFailClosedScorer(unittest.TestCase):
 class TestCurvePricing(unittest.TestCase):
     @staticmethod
     def _curve(v_tok, v_sol, complete=False):
-        raw = bytes(8) + struct.pack("<QQQQQ", v_tok, v_sol, 0, 0, 10**15) + bytes([1 if complete else 0]) + bytes(32)
-        return {"data": [base64.b64encode(raw).decode(), "base64"]}
+        raw = bytearray(151)
+        raw[0:8] = bytes.fromhex("17b7f83760d8ac60")   # the BondingCurve discriminator
+        struct.pack_into("<QQQQQ", raw, 8, v_tok, v_sol, 0, 0, 10**15)
+        raw[48] = 1 if complete else 0
+        return {"data": [base64.b64encode(bytes(raw)).decode(), "base64"]}
 
     def test_curve_price_used_when_available(self):
         import bot.trader as trader
