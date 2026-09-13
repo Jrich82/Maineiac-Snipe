@@ -22,6 +22,7 @@ from bot import state
 from bot.notifications import notify_high_score_token
 from bot import journal
 from bot import health
+from bot import protocol_watch
 
 async def run_scanner(snipe_callback=None):
     """
@@ -74,6 +75,7 @@ async def handle_token(msg: dict, ws, snipe_callback):
     """
     if "mint" not in msg:
         return
+    protocol_watch.watch.observe_message(msg)
 
     v_tokens = float(msg.get("vTokensInBondingCurve") or 0)
     v_sol = float(msg.get("vSolInBondingCurve") or msg.get("liquidity") or 0)
