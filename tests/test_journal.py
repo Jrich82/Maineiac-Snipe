@@ -280,6 +280,29 @@ class TestPathScheduler(JournalBase):
         row = self.db.get_decision(did)
         self.assertEqual((row["curve_quote"], row["curve_mayhem"]), ("SOL", 1))
 
+    def test_tick_alive(self):
+        alive = self.journal.tick_alive
+        self.assertTrue(alive({"due": 12, "written": 11, "finished": 0, "errors": 1}), "one bad row is not a stall")
+        self.assertTrue(alive({"due": 0, "written": 0, "finished": 3, "errors": 0}), "nothing due is fine")
+        self.assertFalse(alive({"due": 12, "written": 0, "finished": 0, "errors": 1}), "work but nothing written")
+
+    def test_a_reserve_too_large_for_sqlite_is_an_error_row_not_a_lost_tick(self):
+        msg = {"mint": "MintX", "bondingCurveKey": "CurveX", "vTokensInBondingCurve": 1_073_000_000.0,
+               "vSolInBondingCurve": 30.0, "marketCapSol": 28.0, "solAmount": 0, "initialBuy": 0}
+        token = {"address": "MintX", "symbol": "X", "source": "pump.fun", "score": 10}
+        did = self.journal.record_candidate(token, decision="SKIP_AUTO_OFF", gate=65, raw=msg)
+        conn = self.db._get_connection()
+        conn.execute("UPDATE decisions SET seen_at = ? WHERE decision_id = ?",
+                     ((datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=40)).isoformat(), did))
+        conn.commit(); conn.close()
+        acct = {"data": [_curve_account(2**63 + 5, 30 * 10**9), "base64"]}
+        with mock.patch.object(self.journal, "fetch_accounts", mock.AsyncMock(return_value=[acct])):
+            st = asyncio.run(self.journal.path_tick())
+        self.assertEqual((st["written"], st["errors"]), (1, 0))
+        point = {p["checkpoint_s"]: p for p in self.db.get_path(did)}[30]
+        self.assertEqual(point["status"], "error")
+        self.assertIn("64-bit", point["error"])
+
     def test_path_tick_rejects_an_account_owned_by_another_program(self):
         msg = {"mint": "MintO", "bondingCurveKey": "CurveO", "vTokensInBondingCurve": 1_073_000_000.0,
                "vSolInBondingCurve": 30.0, "marketCapSol": 28.0, "solAmount": 0, "initialBuy": 0}

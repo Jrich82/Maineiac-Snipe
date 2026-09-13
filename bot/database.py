@@ -1054,6 +1054,20 @@ def insert_path_point(row: dict) -> None:
     conn.close()
 
 
+def insert_path_points(rows: list[dict]) -> None:
+    """Insert one tick's path points in a single transaction (see bot.journal.path_tick)."""
+    if not rows:
+        return
+    cols = list(rows[0].keys())
+    conn = _get_connection()
+    conn.executemany(
+        f"INSERT OR REPLACE INTO candidate_path ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+        [[r[c] for c in cols] for r in rows],
+    )
+    conn.commit()
+    conn.close()
+
+
 def get_path(decision_id: str) -> list[dict]:
     conn = _get_connection()
     rows = conn.execute(

@@ -178,6 +178,19 @@ PATH_LOG_SAMPLE_RATE = float(os.getenv("PATH_LOG_SAMPLE_RATE", "1.0"))  # fracti
 PATH_TICK_SECONDS = int(os.getenv("PATH_TICK_SECONDS", "5"))
 PATH_GRACE_SECONDS = int(os.getenv("PATH_GRACE_SECONDS", "120"))
 PATH_LOG_MAX_OPEN = int(os.getenv("PATH_LOG_MAX_OPEN", "2000"))
+# One log line per launch seen. Off by default: it was three quarters of bot.log.
+LOG_EVERY_LAUNCH = os.getenv("LOG_EVERY_LAUNCH", "false").lower() == "true"
+
+# Ops tasks registered by scripts/install_task.ps1.
+# scripts/probe_health.py runs every 5 minutes and, while GET /health says ok,
+# pings this URL (a healthchecks.io check): when the pings stop, they email you.
+# Empty = the probe only writes <data dir>\probe.log.
+HEALTHCHECK_PING_URL = os.getenv("HEALTHCHECK_PING_URL", "")
+# scripts/backup_db.py runs nightly: backups go to BACKUP_DIR (default: the
+# `backups` folder beside the data dir), keeping this many daily and weekly copies.
+BACKUP_DIR = os.getenv("BACKUP_DIR", "")
+BACKUP_KEEP_DAILY = int(os.getenv("BACKUP_KEEP_DAILY", "7"))
+BACKUP_KEEP_WEEKLY = int(os.getenv("BACKUP_KEEP_WEEKLY", "4"))
 # Trader: after this many minutes with no price for an open position, mark it
 # STRANDED (logged CRITICAL + Telegram). The position is kept, not sold.
 NO_PRICE_STRANDED_MINUTES = int(os.getenv("NO_PRICE_STRANDED_MINUTES", "30"))

@@ -22,6 +22,7 @@ Nothing here changes a trading decision. It only records.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import json
 import struct
@@ -250,6 +251,9 @@ QUOTE_SOL = db.QUOTE_SOL
 # rate — which understated the ordinary +1h >=2.35x rate by about 4.5x.
 # Mayhem and non-SOL curves start from different reserves, so it is SOL-only.
 GRADUATION_PRICE_SOL_PER_TOKEN = 115.005 / 279_900_000
+# SQLite stores signed 64-bit integers; a reserve above this (nothing real, but
+# an account that is not a curve could decode to one) would fail the insert.
+SQLITE_MAX_INT = 2**63 - 1
 
 
 def curve_address(mint: str) -> str | None:
@@ -380,6 +384,7 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
             accounts = None
         if accounts is not None:
             kinds: dict[str, tuple[str, bool | None]] = {}
+            rows: list[dict[str, Any]] = []
             for (c, cp), acct in zip(work, accounts):
                 row: dict[str, Any] = {
                     "decision_id": c["decision_id"], "checkpoint_s": cp, "observed_at": observed_at,
@@ -393,6 +398,9 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
                         if owner is not None and owner != PUMP_PROGRAM:
                             raise ValueError(f"account not owned by the pump program: {owner}")
                         dec = decode_bonding_curve(acct["data"][0])
+                        if max(dec["v_sol_lamports"], dec["v_tokens_raw"],
+                               dec["real_sol_lamports"], dec["real_tokens_raw"]) > SQLITE_MAX_INT:
+                            raise ValueError("reserve exceeds a signed 64-bit integer")
                         row.update({
                             "status": "complete" if dec["complete"] else "ok",
                             "v_sol_lamports": dec["v_sol_lamports"], "v_tokens_raw": dec["v_tokens_raw"],
@@ -405,25 +413,40 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
                             kinds[c["decision_id"]] = (dec["quote_mint"], dec["is_mayhem"])
                     except Exception as e:
                         row["status"] = "error"; row["error"] = str(e)[:200]
-                try:
-                    db.insert_path_point(row)
-                    stats["written"] += 1
-                except Exception:
-                    stats["errors"] += 1
+                rows.append(row)
+            # One transaction, off the event loop. A connection per row on the
+            # loop was what a tick used to cost, and the feed stalled under it.
+            try:
+                await asyncio.to_thread(db.insert_path_points, rows)
+                stats["written"] += len(rows)
+            except Exception as e:
+                stats["errors"] += 1
+                emit("path_insert_error", err=f"{type(e).__name__}: {e}"[:200], n=len(rows))
             if kinds:
                 try:
-                    db.set_curve_kinds(kinds)
-                except Exception:
+                    await asyncio.to_thread(db.set_curve_kinds, kinds)
+                except Exception as e:
                     stats["errors"] += 1
+                    emit("path_tag_error", err=f"{type(e).__name__}: {e}"[:200], n=len(kinds))
     if finished:
         db.mark_path_done(finished)
         stats["finished"] = len(finished)
     return stats
 
 
+def tick_alive(st: dict[str, int]) -> bool:
+    """
+    Did this tick prove the journal is doing its job? Yes if it wrote points,
+    or had none due. A tick with work that wrote nothing is the failure the
+    watchdog exists for. Any other error in a tick that still wrote is logged,
+    not treated as a stall: that treatment produced a CRITICAL alert every time
+    one row out of a dozen failed.
+    """
+    return st["written"] > 0 or st["due"] == 0
+
+
 async def run_path_logger():
     """Background task: tick every PATH_TICK_SECONDS. Never crashes the bot."""
-    import asyncio
     from bot import state
     from bot import health
     if not _enabled():
@@ -437,14 +460,14 @@ async def run_path_logger():
             try:
                 st = await path_tick(client=client)
                 if st["errors"]:
-                    # The loop is alive but not doing its job — almost always a
-                    # dead or throttled RPC. Deliberately not a beat: a journal
-                    # that cannot read the chain must surface as stale, because
-                    # a run that collects no price paths produces nothing.
                     state.log("WARN", f"Journal path tick: {st}")
-                    health.note("journal", f"tick errors: {st}")
-                else:
+                if tick_alive(st):
                     health.beat("journal", f"due={st['due']} written={st['written']}")
+                else:
+                    # Had work, wrote nothing — almost always a dead or throttled
+                    # RPC. Deliberately not a beat: a journal that cannot read
+                    # the chain must surface as stale.
+                    health.note("journal", f"tick wrote nothing: {st}")
             except Exception as e:
                 state.log("WARN", f"Journal path logger error: {e}")
                 health.note("journal", f"error: {str(e)[:120]}")

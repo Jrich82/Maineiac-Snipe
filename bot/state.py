@@ -253,7 +253,7 @@ def get_positions() -> list:
 def log(log_type: str, message: str):
     """Add a line to the activity log."""
     entry = {
-        "time": datetime.utcnow().strftime("%H:%M:%S"),
+        "time": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
         "type": log_type.upper(),
         "msg": message,
     }
