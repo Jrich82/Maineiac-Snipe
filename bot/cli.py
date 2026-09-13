@@ -14,6 +14,7 @@ Commands
   verify       Live check of the bonding-curve decoder (needs RPC access)
   token        Where the API token lives; --show prints it
   metadata     Backfill token metadata (socials) from each launch's uri
+  telegram     Set up Telegram alerts: validates the token, finds your chat id, sends a test
   wipe-sim     Delete sim_replay rows from the journal/learner
   test         Run the offline test suite
   help         This text
@@ -463,6 +464,12 @@ def cmd_metadata(args) -> int:
     return 0
 
 
+def cmd_telegram(args) -> int:
+    """Finish Telegram setup: validate the token, find the chat id, send a test."""
+    return subprocess.call([sys.executable, str(ROOT / "scripts" / "setup_telegram.py")] + list(args.rest),
+                           cwd=str(ROOT), env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"))
+
+
 def cmd_verify(args) -> int:
     import asyncio
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -524,6 +531,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--order", default="spread", choices=("spread", "newest", "oldest"),
                    help="spread (default) samples across the whole window; newest keeps up with live")
     p.set_defaults(fn=cmd_metadata)
+    p = sub.add_parser("telegram", help="set up Telegram alerts (finds your chat id)"); p.set_defaults(fn=cmd_telegram, passthrough=True)
     p = sub.add_parser("wipe-sim", help="delete sim_replay rows"); p.set_defaults(fn=cmd_wipe_sim)
     p = sub.add_parser("test", help="run the offline tests"); p.add_argument("-v", "--verbose", action="store_true"); p.set_defaults(fn=cmd_test)
     p = sub.add_parser("help"); p.set_defaults(fn=cmd_help)
