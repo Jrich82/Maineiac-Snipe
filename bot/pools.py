@@ -155,7 +155,9 @@ async def run_pool_logger():
     """Background task: tick every POOL_TICK_SECONDS. Never crashes the bot."""
     from bot import health, state
     tick = max(5, int(getattr(cfg, "POOL_TICK_SECONDS", 15)))
-    tagged = db.tag_recent_graduations(max_age_s=checkpoints()[-1])
+    # Off the loop: this scans every ordinary decision once, about a minute on
+    # a week of data, and blocked startup (and the port) the first time it ran.
+    tagged = await asyncio.to_thread(db.tag_recent_graduations, checkpoints()[-1])
     state.log("INFO", f"Pool logger started — graduates read at {checkpoints()} s after graduation, "
                       f"tick {tick}s; {tagged} recent graduates picked up")
     async with httpx.AsyncClient(timeout=10.0) as client:

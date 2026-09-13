@@ -104,7 +104,7 @@ async def handle_token(msg: dict, ws, snipe_callback):
     raw = {k: msg.get(k) for k in (
         "signature", "mint", "traderPublicKey", "txType", "initialBuy", "solAmount",
         "bondingCurveKey", "vTokensInBondingCurve", "vSolInBondingCurve", "marketCapSol",
-        "uri", "pool",
+        "uri", "pool", "is_mayhem_mode",
     )}
 
     score, reasons = score_token(token)

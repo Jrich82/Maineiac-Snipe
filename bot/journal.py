@@ -170,6 +170,9 @@ def record_candidate(
             row[col] = str(raw.get(k) or "")[:256]
         for k, col in _RAW_NUM.items():
             row[col] = _num(raw.get(k))
+        # The feed started carrying the Mayhem flag on 2026-09-13; kept as sent,
+        # beside the flag read from the curve, so the two can be compared.
+        row["feed_mayhem"] = None if raw.get("is_mayhem_mode") is None else int(bool(raw["is_mayhem_mode"]))
         # The feed's bondingCurveKey is wrong for about 12% of pump launches, so
         # derive the curve from the mint and keep what the feed sent beside it.
         row["feed_curve_key"] = row["bonding_curve"]

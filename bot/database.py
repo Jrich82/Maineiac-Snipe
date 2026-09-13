@@ -282,7 +282,9 @@ def init_db():
                                           # then follows the PumpSwap pool until pool_done
                                           "graduated_at": "TEXT", "pool_done": "INTEGER DEFAULT 0",
                                           # bot.early_trades: NULL = not selected, due, done, error
-                                          "early_trades": "TEXT"})
+                                          "early_trades": "TEXT",
+                                          # PumpPortal's is_mayhem_mode, as sent (NULL before 2026-09-13)
+                                          "feed_mayhem": "INTEGER"})
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_decisions_pool ON decisions(graduated_at, pool_done)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_decisions_early ON decisions(early_trades)")
 

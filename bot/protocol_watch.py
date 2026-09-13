@@ -41,7 +41,7 @@ UPGRADEABLE_LOADER = "BPFLoaderUpgradeab1e11111111111111111111111"
 BONDING_CURVE_DISCRIMINATOR = bytes.fromhex("17b7f83760d8ac60")
 PLACEHOLDER_CURVE_KEY = "BwWK17cbHxwWBKZkUYvzxLcNQ1YVyaFezduWbtm2de6s"  # the Mayhem program's sol-vault
 
-KNOWN_CURVE_LENGTHS = {115, 124, 150, 151}
+KNOWN_CURVE_LENGTHS = {115, 124, 125, 150, 151}   # 125 appeared 2026-09-13, three quarters of new curves
 CURVE_FIELDS_END = 115                       # quote_mint ends here; nothing is defined past it
 TOKEN_OFFSET_RAW = 279_900_000 * 10**6       # virtual - real tokens, every curve kind
 SOL_OFFSET_LAMPORTS = 30 * 10**9             # virtual - real SOL, ordinary curves only
@@ -51,6 +51,7 @@ KNOWN_MESSAGE_KEYS = {
     "signature", "mint", "traderPublicKey", "txType", "initialBuy", "solAmount",
     "bondingCurveKey", "vTokensInBondingCurve", "vSolInBondingCurve", "marketCapSol",
     "name", "symbol", "uri", "pool",
+    "is_mayhem_mode",   # first seen 2026-09-13, caught by this watcher on its first run
 }
 # Assets the feed has put in the mint field instead of the token.
 QUOTE_ASSETS = {
