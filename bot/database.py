@@ -276,7 +276,8 @@ def init_db():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_decisions_path ON decisions(track_path, path_done)")
     # The kind of curve the token trades on, read from its curve account by the
     # path logger (bot.journal.decode_bonding_curve). NULL = not read yet.
-    _ensure_columns(cursor, "decisions", {"curve_quote": "TEXT", "curve_mayhem": "INTEGER"})
+    _ensure_columns(cursor, "decisions", {"curve_quote": "TEXT", "curve_mayhem": "INTEGER",
+                                          "feed_curve_key": "TEXT"})
 
     # Forward price path: one row per (candidate, checkpoint), read from the
     # bonding-curve account. checkpoint_s = 0 is the PumpPortal message itself.
@@ -581,9 +582,10 @@ QUOTE_SOL = "SOL"
 # One WHERE fragment per curve kind. Mirrors bot.journal.curve_kind, which
 # explains the kinds; untagged rows count as "sol" there and here.
 CURVE_KIND_SQL = {
-    "sol": "(d.curve_quote IS NULL OR d.curve_quote = 'SOL') AND COALESCE(d.curve_mayhem, 0) = 0",
-    "mayhem": "(d.curve_quote IS NULL OR d.curve_quote = 'SOL') AND d.curve_mayhem = 1",
+    "sol": "d.curve_quote = 'SOL' AND COALESCE(d.curve_mayhem, 0) = 0",
+    "mayhem": "d.curve_quote = 'SOL' AND d.curve_mayhem = 1",
     "other_quote": "d.curve_quote IS NOT NULL AND d.curve_quote != 'SOL'",
+    "unknown": "d.curve_quote IS NULL",
 }
 
 
@@ -1052,6 +1054,20 @@ def insert_path_point(row: dict) -> None:
     conn.close()
 
 
+def insert_path_points(rows: list[dict]) -> None:
+    """Insert one tick's path points in a single transaction (see bot.journal.path_tick)."""
+    if not rows:
+        return
+    cols = list(rows[0].keys())
+    conn = _get_connection()
+    conn.executemany(
+        f"INSERT OR REPLACE INTO candidate_path ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+        [[r[c] for c in cols] for r in rows],
+    )
+    conn.commit()
+    conn.close()
+
+
 def get_path(decision_id: str) -> list[dict]:
     conn = _get_connection()
     rows = conn.execute(
@@ -1111,18 +1127,57 @@ def set_curve_kinds(kinds: dict[str, tuple[str, bool | None]]) -> None:
 
 
 def get_untagged_curves(limit: int = 1_000_000) -> list[dict]:
-    """Untagged decisions whose curve account was read at least once (see scripts/backfill_curve_kind.py)."""
+    """
+    Untagged decisions whose curve the path logger tried to read (see
+    scripts/backfill_curve_kind.py). Rows whose every read failed are included:
+    those are the launches the feed pointed at the wrong account, and the curve
+    derived from their mint is readable.
+    """
     conn = _get_connection()
     rows = conn.execute(
-        """SELECT d.decision_id, d.bonding_curve FROM decisions d
+        """SELECT d.decision_id, d.bonding_curve, d.mint FROM decisions d
            WHERE d.curve_quote IS NULL AND d.bonding_curve != ''
              AND EXISTS (SELECT 1 FROM candidate_path p WHERE p.decision_id = d.decision_id
-                         AND p.checkpoint_s > 0 AND p.status IN ('ok', 'complete'))
+                         AND p.checkpoint_s > 0)
            LIMIT ?""",
         (int(limit),),
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def set_derived_curves(pairs: list[tuple[str, str]]) -> None:
+    """Point decisions at the curve derived from their mint, keeping the feed's key."""
+    if not pairs:
+        return
+    conn = _get_connection()
+    conn.executemany(
+        "UPDATE decisions SET feed_curve_key = COALESCE(feed_curve_key, bonding_curve), "
+        "bonding_curve = ? WHERE decision_id = ?",
+        pairs,
+    )
+    conn.commit()
+    conn.close()
+
+
+def set_graduation_prices(price: float) -> int:
+    """
+    Give every ordinary SOL graduation its final curve price. A completed curve
+    is zeroed on chain, so these rows were stored with no price and dropped out
+    of every outcome rate. Returns how many rows were filled.
+    """
+    conn = _get_connection()
+    cur = conn.execute(
+        """UPDATE candidate_path SET price_sol_per_token = ?
+           WHERE status = 'complete' AND price_sol_per_token IS NULL
+             AND decision_id IN (SELECT decision_id FROM decisions
+                                 WHERE curve_quote = 'SOL' AND COALESCE(curve_mayhem, 0) = 0)""",
+        (price,),
+    )
+    n = cur.rowcount
+    conn.commit()
+    conn.close()
+    return n
 
 
 def get_path_matrix(since: str | None = None, limit: int = 20000) -> list[dict]:

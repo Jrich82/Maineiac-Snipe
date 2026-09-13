@@ -22,6 +22,7 @@ Nothing here changes a trading decision. It only records.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import json
 import struct
@@ -33,6 +34,7 @@ from typing import Any
 
 import base58
 import httpx
+from solders.pubkey import Pubkey
 
 from bot import config as cfg
 from bot import database as db
@@ -167,6 +169,13 @@ def record_candidate(
             row[col] = str(raw.get(k) or "")[:256]
         for k, col in _RAW_NUM.items():
             row[col] = _num(raw.get(k))
+        # The feed's bondingCurveKey is wrong for about 12% of pump launches, so
+        # derive the curve from the mint and keep what the feed sent beside it.
+        row["feed_curve_key"] = row["bonding_curve"]
+        if row["pool"] == "pump" and row["mint"]:
+            derived = curve_address(row["mint"])
+            if derived:
+                row["bonding_curve"] = derived
         v_sol, v_tok, sol_amt = row.get("v_sol"), row.get("v_tokens"), row.get("sol_amount")
         row["dev_buy_pct_of_curve"] = (sol_amt / v_sol * 100.0) if (sol_amt and v_sol) else None
         row["curve_pct_est"] = (
@@ -217,38 +226,68 @@ def record_result(decision_id: str | None, result: str, position_opened: bool | 
 
 # ── Bonding-curve account decoding ──────────────────────────────────────────
 
-# Pump program BondingCurve account (anchor): 8-byte discriminator, then
-#   virtual_token_reserves u64, virtual_sol_reserves u64,
-#   real_token_reserves u64,    real_sol_reserves u64,
-#   token_total_supply u64,     complete bool(u8) @48, creator pubkey @49,
-#   is_mayhem_mode bool(u8) @81, a further bool @82, quote mint pubkey @83.
-# Layout per the public pump program IDL through is_mayhem_mode. The quote mint
-# is not in the published IDL; it was identified on-chain: on a curve with a
-# non-zero @83, trades move the curve's balance in THAT mint and never its
-# lamports, and the program prices them off these same reserves. All zeros
-# means SOL. For any other quote the "sol" reserves are raw units of that asset,
-# so the account holds no SOL price at all.
-BONDING_CURVE_MIN_LEN = 49
+# Pump program BondingCurve account, per the public IDL (idl/pump.json):
+#   8-byte discriminator, then virtual_token_reserves u64, virtual_quote_reserves
+#   u64, real_token_reserves u64, real_quote_reserves u64, token_total_supply u64,
+#   complete bool @48, creator pubkey @49, is_mayhem_mode bool @81,
+#   is_cashback_coin bool @82, quote_mint pubkey @83..115.
+# "quote" was called "sol" until 2026-05-15, and the field names here still are:
+# for a SOL curve they are lamports. For any other quote_mint they are raw units
+# of that asset, so the account holds no SOL price at all. All-zero = SOL.
+# Account lengths seen in the wild: 115, 124, 150, 151 — length says nothing
+# about the kind, so only the discriminator identifies a curve.
+PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+BONDING_CURVE_DISCRIMINATOR = bytes.fromhex("17b7f83760d8ac60")
+BONDING_CURVE_MIN_LEN = 115
 TOKEN_DECIMALS = 6
 CURVE_MAYHEM_OFFSET = 81
+CURVE_CASHBACK_OFFSET = 82
 CURVE_QUOTE_MINT_OFFSET = 83
 QUOTE_SOL = db.QUOTE_SOL
+# A graduating SOL curve is zeroed on completion, so its last on-curve price is
+# not readable afterwards: it is fixed at 115.005 virtual SOL over the 279.9M
+# virtual tokens that remain (30 SOL initial + 85.005 SOL raised). Without this
+# a graduation reads as "no price" and the token silently leaves every outcome
+# rate — which understated the ordinary +1h >=2.35x rate by about 4.5x.
+# Mayhem and non-SOL curves start from different reserves, so it is SOL-only.
+GRADUATION_PRICE_SOL_PER_TOKEN = 115.005 / 279_900_000
+# SQLite stores signed 64-bit integers; a reserve above this (nothing real, but
+# an account that is not a curve could decode to one) would fail the insert.
+SQLITE_MAX_INT = 2**63 - 1
+
+
+def curve_address(mint: str) -> str | None:
+    """
+    The token's bonding-curve account, derived from the mint. PumpPortal sends
+    the Mayhem program's sol-vault instead of the curve for about 12% of
+    launches, so the mint is the only input worth trusting. None if the mint is
+    not a pubkey (the feed also puts quote mints in that field).
+    """
+    try:
+        pda, _bump = Pubkey.find_program_address(
+            [b"bonding-curve", bytes(Pubkey.from_string(mint))], Pubkey.from_string(PUMP_PROGRAM)
+        )
+        return str(pda)
+    except Exception:
+        return None
 
 
 def decode_bonding_curve(data_b64: str) -> dict[str, Any]:
     raw = base64.b64decode(data_b64)
     if len(raw) < BONDING_CURVE_MIN_LEN:
         raise ValueError(f"bonding curve account too short: {len(raw)} bytes")
+    if raw[:8] != BONDING_CURVE_DISCRIMINATOR:
+        raise ValueError(f"not a bonding curve account: discriminator {raw[:8].hex()}")
     v_tok, v_sol, r_tok, r_sol, supply = struct.unpack_from("<QQQQQ", raw, 8)
     complete = bool(raw[48])
-    # None means the account is too short to carry the field, not "no".
-    is_mayhem = bool(raw[CURVE_MAYHEM_OFFSET]) if len(raw) > CURVE_MAYHEM_OFFSET else None
-    quote_mint = None
-    if len(raw) >= CURVE_QUOTE_MINT_OFFSET + 32:
-        q = raw[CURVE_QUOTE_MINT_OFFSET:CURVE_QUOTE_MINT_OFFSET + 32]
-        quote_mint = QUOTE_SOL if q == bytes(32) else base58.b58encode(q).decode()
-    sol_quoted = quote_mint in (None, QUOTE_SOL)
+    is_mayhem = bool(raw[CURVE_MAYHEM_OFFSET])
+    is_cashback = bool(raw[CURVE_CASHBACK_OFFSET])
+    q = raw[CURVE_QUOTE_MINT_OFFSET:CURVE_QUOTE_MINT_OFFSET + 32]
+    quote_mint = QUOTE_SOL if q == bytes(32) else base58.b58encode(q).decode()
+    sol_quoted = quote_mint == QUOTE_SOL
     price = (v_sol / 1e9) / (v_tok / 10**TOKEN_DECIMALS) if (v_tok > 0 and sol_quoted) else None
+    if complete and sol_quoted and not is_mayhem:
+        price = GRADUATION_PRICE_SOL_PER_TOKEN
     mcap = price * (supply / 10**TOKEN_DECIMALS) if (price is not None and supply) else None
     return {
         "v_tokens_raw": v_tok,
@@ -260,6 +299,7 @@ def decode_bonding_curve(data_b64: str) -> dict[str, Any]:
         "price_sol_per_token": price,
         "mcap_sol": mcap,
         "is_mayhem": is_mayhem,
+        "is_cashback": is_cashback,
         "quote_mint": quote_mint,
     }
 
@@ -344,6 +384,7 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
             accounts = None
         if accounts is not None:
             kinds: dict[str, tuple[str, bool | None]] = {}
+            rows: list[dict[str, Any]] = []
             for (c, cp), acct in zip(work, accounts):
                 row: dict[str, Any] = {
                     "decision_id": c["decision_id"], "checkpoint_s": cp, "observed_at": observed_at,
@@ -353,7 +394,13 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
                 }
                 if acct and acct.get("data"):
                     try:
+                        owner = acct.get("owner")
+                        if owner is not None and owner != PUMP_PROGRAM:
+                            raise ValueError(f"account not owned by the pump program: {owner}")
                         dec = decode_bonding_curve(acct["data"][0])
+                        if max(dec["v_sol_lamports"], dec["v_tokens_raw"],
+                               dec["real_sol_lamports"], dec["real_tokens_raw"]) > SQLITE_MAX_INT:
+                            raise ValueError("reserve exceeds a signed 64-bit integer")
                         row.update({
                             "status": "complete" if dec["complete"] else "ok",
                             "v_sol_lamports": dec["v_sol_lamports"], "v_tokens_raw": dec["v_tokens_raw"],
@@ -366,25 +413,40 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
                             kinds[c["decision_id"]] = (dec["quote_mint"], dec["is_mayhem"])
                     except Exception as e:
                         row["status"] = "error"; row["error"] = str(e)[:200]
-                try:
-                    db.insert_path_point(row)
-                    stats["written"] += 1
-                except Exception:
-                    stats["errors"] += 1
+                rows.append(row)
+            # One transaction, off the event loop. A connection per row on the
+            # loop was what a tick used to cost, and the feed stalled under it.
+            try:
+                await asyncio.to_thread(db.insert_path_points, rows)
+                stats["written"] += len(rows)
+            except Exception as e:
+                stats["errors"] += 1
+                emit("path_insert_error", err=f"{type(e).__name__}: {e}"[:200], n=len(rows))
             if kinds:
                 try:
-                    db.set_curve_kinds(kinds)
-                except Exception:
+                    await asyncio.to_thread(db.set_curve_kinds, kinds)
+                except Exception as e:
                     stats["errors"] += 1
+                    emit("path_tag_error", err=f"{type(e).__name__}: {e}"[:200], n=len(kinds))
     if finished:
         db.mark_path_done(finished)
         stats["finished"] = len(finished)
     return stats
 
 
+def tick_alive(st: dict[str, int]) -> bool:
+    """
+    Did this tick prove the journal is doing its job? Yes if it wrote points,
+    or had none due. A tick with work that wrote nothing is the failure the
+    watchdog exists for. Any other error in a tick that still wrote is logged,
+    not treated as a stall: that treatment produced a CRITICAL alert every time
+    one row out of a dozen failed.
+    """
+    return st["written"] > 0 or st["due"] == 0
+
+
 async def run_path_logger():
     """Background task: tick every PATH_TICK_SECONDS. Never crashes the bot."""
-    import asyncio
     from bot import state
     from bot import health
     if not _enabled():
@@ -398,14 +460,14 @@ async def run_path_logger():
             try:
                 st = await path_tick(client=client)
                 if st["errors"]:
-                    # The loop is alive but not doing its job — almost always a
-                    # dead or throttled RPC. Deliberately not a beat: a journal
-                    # that cannot read the chain must surface as stale, because
-                    # a run that collects no price paths produces nothing.
                     state.log("WARN", f"Journal path tick: {st}")
-                    health.note("journal", f"tick errors: {st}")
-                else:
+                if tick_alive(st):
                     health.beat("journal", f"due={st['due']} written={st['written']}")
+                else:
+                    # Had work, wrote nothing — almost always a dead or throttled
+                    # RPC. Deliberately not a beat: a journal that cannot read
+                    # the chain must surface as stale.
+                    health.note("journal", f"tick wrote nothing: {st}")
             except Exception as e:
                 state.log("WARN", f"Journal path logger error: {e}")
                 health.note("journal", f"error: {str(e)[:120]}")
@@ -420,21 +482,36 @@ DRAWDOWN_BUCKETS = (("le_0_824x", 0.824), ("le_0_5x", 0.5), ("le_0_2x", 0.2))
 
 # The kinds of bonding curve a pump.fun token can trade on, read from its curve
 # account (see decode_bonding_curve). Only "sol" is the ordinary market.
-CURVE_KINDS = ("sol", "mayhem", "other_quote")
+CURVE_KINDS = ("sol", "mayhem", "other_quote", "unknown")
 
 
 def curve_kind(quote_mint: str | None, is_mayhem: int | bool | None) -> str:
     """
-    "sol": an ordinary SOL-quoted curve. "mayhem": SOL-quoted with Mayhem mode on,
-    so an AI agent trades the token for its first 24 hours - real prices from a
-    different market. "other_quote": quoted in another asset, whose reserves hold
-    no SOL price. Untagged (None) counts as "sol": scripts/backfill_curve_kind.py
-    tags history, and the path logger tags each new token on its first read.
-    Mirrors database.CURVE_KIND_SQL.
+    "sol": an ordinary SOL-quoted curve, the only ordinary market. "mayhem":
+    SOL-quoted with Mayhem mode on, so an AI agent trades the token for its
+    first 24 hours; those curves hold almost no real SOL, so their prices are
+    quoted but not realisable. "other_quote": priced in another asset, whose
+    reserves hold no SOL price. "unknown": the curve has not been read yet, so
+    the kind is not known — counted apart rather than folded into "sol", because
+    most untagged rows turned out to be Mayhem launches hiding behind the feed's
+    placeholder key. Mirrors database.CURVE_KIND_SQL.
     """
-    if quote_mint not in (None, QUOTE_SOL):
+    if quote_mint is None:
+        return "unknown"
+    if quote_mint != QUOTE_SOL:
         return "other_quote"
     return "mayhem" if is_mayhem else "sol"
+
+
+def is_instant_graduation(cps: dict[int, dict]) -> bool:
+    """
+    True when the curve had already graduated at its first reading. About 1,240
+    of these exist: a dev buy large enough to complete the curve in the create
+    transaction. They are not launches anyone could have traded, so they are
+    counted apart from the outcome rates.
+    """
+    after_launch = sorted(cp for cp in cps if cp > 0)
+    return bool(after_launch) and cps[after_launch[0]].get("status") == "complete"
 
 
 def summarize(since_hours: float | None = None) -> dict[str, Any]:
@@ -448,11 +525,18 @@ def summarize(since_hours: float | None = None) -> dict[str, Any]:
     reported beside it, and curves quoted in another asset are left out.
     """
     since = _iso(_utcnow() - timedelta(hours=since_hours)) if since_hours else None
-    rows = db.get_path_matrix(since=since)
+    # Every row, not the 20k newest: the default limit silently cut the summary
+    # down to the last couple of hours.
+    rows = db.get_path_matrix(since=since, limit=10_000_000)
     by_kind: dict[str, dict[str, dict[int, dict]]] = {k: {} for k in CURVE_KINDS}
     for r in rows:
         kind = curve_kind(r.get("curve_quote"), r.get("curve_mayhem"))
         by_kind[kind].setdefault(r["decision_id"], {})[int(r["checkpoint_s"])] = r
+    instant = {k: {d: cps for d, cps in by_id.items() if is_instant_graduation(cps)}
+               for k, by_id in by_kind.items()}
+    for k, by_id in by_kind.items():
+        for did in instant[k]:
+            by_id.pop(did, None)
 
     def with_t0(by_id: dict[str, dict[int, dict]]) -> int:
         return sum(1 for cps in by_id.values() if (cps.get(0) or {}).get("price_sol_per_token"))
@@ -460,6 +544,7 @@ def summarize(since_hours: float | None = None) -> dict[str, Any]:
     return {
         "since": since,
         "candidates_with_t0": with_t0(by_kind["sol"]),
+        "instant_graduations": {k: len(v) for k, v in instant.items()},
         "checkpoints_s": checkpoints(),
         "by_checkpoint": _checkpoint_table(by_kind["sol"]),
         "by_checkpoint_mayhem": _checkpoint_table(by_kind["mayhem"]),
@@ -473,8 +558,10 @@ def summarize(since_hours: float | None = None) -> dict[str, Any]:
         "by_pool": db.get_decision_counts_by_pool(since=since),
         "note": "ratio = curve price at checkpoint / curve price at the newToken message. "
                 "2.35x and 0.824x are what the default TP/SL need after the 15% slippage haircut. "
-                "by_checkpoint is ordinary SOL curves; Mayhem-mode curves are by_checkpoint_mayhem; "
-                "curves quoted in another asset (PUMP, USDC, tokenized stocks) are excluded.",
+                "by_checkpoint is ordinary SOL curves; Mayhem-mode curves are by_checkpoint_mayhem "
+                "and their prices are quoted but not realisable (those curves hold almost no real "
+                "SOL); curves quoted in another asset (PUMP, USDC, tokenized stocks) and curves not "
+                "yet read are excluded. A graduation counts as an outcome at the final curve price.",
     }
 
 

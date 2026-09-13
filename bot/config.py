@@ -178,6 +178,19 @@ PATH_LOG_SAMPLE_RATE = float(os.getenv("PATH_LOG_SAMPLE_RATE", "1.0"))  # fracti
 PATH_TICK_SECONDS = int(os.getenv("PATH_TICK_SECONDS", "5"))
 PATH_GRACE_SECONDS = int(os.getenv("PATH_GRACE_SECONDS", "120"))
 PATH_LOG_MAX_OPEN = int(os.getenv("PATH_LOG_MAX_OPEN", "2000"))
+# One log line per launch seen. Off by default: it was three quarters of bot.log.
+LOG_EVERY_LAUNCH = os.getenv("LOG_EVERY_LAUNCH", "false").lower() == "true"
+
+# Ops tasks registered by scripts/install_task.ps1.
+# scripts/probe_health.py runs every 5 minutes and, while GET /health says ok,
+# pings this URL (a healthchecks.io check): when the pings stop, they email you.
+# Empty = the probe only writes <data dir>\probe.log.
+HEALTHCHECK_PING_URL = os.getenv("HEALTHCHECK_PING_URL", "")
+# scripts/backup_db.py runs nightly: backups go to BACKUP_DIR (default: the
+# `backups` folder beside the data dir), keeping this many daily and weekly copies.
+BACKUP_DIR = os.getenv("BACKUP_DIR", "")
+BACKUP_KEEP_DAILY = int(os.getenv("BACKUP_KEEP_DAILY", "7"))
+BACKUP_KEEP_WEEKLY = int(os.getenv("BACKUP_KEEP_WEEKLY", "4"))
 # Trader: after this many minutes with no price for an open position, mark it
 # STRANDED (logged CRITICAL + Telegram). The position is kept, not sold.
 NO_PRICE_STRANDED_MINUTES = int(os.getenv("NO_PRICE_STRANDED_MINUTES", "30"))
@@ -213,8 +226,15 @@ LEARNING_INCLUDE_SIM = os.getenv("LEARNING_INCLUDE_SIM", "false").lower() == "tr
 
 # Exit-rule sweep over journaled paths (bot/sweep.py). Curve fills use the
 # pump.fun fee and a per-leg tx cost; both are assumptions, both are printed.
-PUMP_FEE_BPS = int(os.getenv("PUMP_FEE_BPS", "100"))
+# 1.25% on the curve: 95 bps protocol + 30 bps creator, read from the on-chain
+# FeeConfig account and confirmed at pump.fun/docs/fees. It was 100 bps until
+# the 2025-09 dynamic-fee change.
+PUMP_FEE_BPS = int(os.getenv("PUMP_FEE_BPS", "125"))
 SWEEP_TX_COST_SOL = float(os.getenv("SWEEP_TX_COST_SOL", "0.000055"))
+# A transaction that has to compete to land pays a tip as well, and the buy has
+# to create a token account whose rent it does not get back here.
+SWEEP_TIP_SOL = float(os.getenv("SWEEP_TIP_SOL", "0.001"))
+SWEEP_TOKEN_ACCOUNT_RENT_SOL = float(os.getenv("SWEEP_TOKEN_ACCOUNT_RENT_SOL", "0.00203928"))
 
 # Periodic Telegram learning digest (reuses TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)
 LEARNING_DIGEST_ENABLED = os.getenv("LEARNING_DIGEST_ENABLED", "true").lower() == "true"

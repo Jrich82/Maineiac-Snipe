@@ -127,10 +127,11 @@ class TestStoreAndQueue(unittest.TestCase):
             "INSERT INTO decisions (decision_id, seen_at, source, mint, symbol, mode, "
             "filter_score, score, gate, reasons, decision, block_reason, pool, "
             "bonding_curve, uri, dev_buy_pct_of_curve, market_cap_sol, initial_buy, "
-            "v_sol, curve_pct_est) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "v_sol, curve_pct_est, curve_quote, curve_mayhem) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (did, seen_at, "pump.fun", "M" + did[:8], "T", "paper", 10, 10, 65, "[]",
              "SKIP_AUTO_OFF", "AUTO_SNIPE=false", "pump", "C" + did[:8], uri,
-             1.0, 30.0, 1e6, 30.0, 1.0))
+             1.0, 30.0, 1e6, 30.0, 1.0, "SOL", 0))
         for cp, price in ((0, 1.0), (3600, ratio)):
             conn.execute(
                 "INSERT INTO candidate_path (decision_id, checkpoint_s, observed_at, status, "

@@ -16,7 +16,7 @@ import json
 import websockets
 from datetime import datetime
 
-from bot.config import PUMP_WS_URL, AUTO_SNIPE, MIN_SCORE
+from bot.config import PUMP_WS_URL, AUTO_SNIPE, MIN_SCORE, LOG_EVERY_LAUNCH
 from bot.filters import score_token
 from bot import state
 from bot.notifications import notify_high_score_token
@@ -124,8 +124,10 @@ async def handle_token(msg: dict, ws, snipe_callback):
         gate = get_effective_min_score(MIN_SCORE)
     except Exception:
         gate = MIN_SCORE
-    flag = "🔥" if score >= 80 else "✅" if score >= gate else "❌"
-    print(f"[SCANNER] {flag} {token['symbol']} | Score: {score} | MC: {token['market_cap_sol']:.1f} SOL | {', '.join(reasons)}")
+    # One line per launch was three quarters of bot.log; off unless asked for.
+    if LOG_EVERY_LAUNCH:
+        flag = "🔥" if score >= 80 else "✅" if score >= gate else "❌"
+        print(f"[SCANNER] {flag} {token['symbol']} | Score: {score} | MC: {token['market_cap_sol']:.1f} SOL | {', '.join(reasons)}")
 
     state.add_token(token)
 
@@ -162,7 +164,9 @@ async def handle_token(msg: dict, ws, snipe_callback):
         decision, why = "SKIP_PAUSED", "bot paused"
     else:
         decision, why = "SNIPE", ""
-    journal.record_candidate(token, decision=decision, block_reason=why, gate=gate, raw=raw)
+    # Off the event loop: the record is two SQLite writes, and at ~25 launches a
+    # minute doing them on the loop is what stalled the feed.
+    await asyncio.to_thread(journal.record_candidate, token, decision=decision, block_reason=why, gate=gate, raw=raw)
 
     if decision == "SNIPE":
         print(f"[SCANNER] Auto-sniping {token['symbol']} (score {score})")

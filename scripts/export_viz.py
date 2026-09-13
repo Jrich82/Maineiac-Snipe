@@ -10,6 +10,10 @@ what goes in them. A scheduled task runs this and pushes the result.
   python scripts/export_viz.py --paths 300     -> smaller path sample
   python scripts/export_viz.py --stdout        -> print, write nothing
 
+A graduation counts as an outcome at the final curve price, launches that had
+already graduated at their first reading are set aside, and curves not yet read
+are left out rather than counted as ordinary.
+
 Launches are split by the kind of curve they trade on (bot.journal.curve_kind).
 Ordinary SOL curves are the headline. Mayhem-mode curves, where an AI agent
 trades the token for its first 24 hours, are real prices from a different
@@ -121,14 +125,29 @@ def build(n_paths: int = 400, n_mayhem: int = 160, mayhem_winner_cap: int = 80) 
     ):
         by_id.setdefault(r["decision_id"], {})[r["checkpoint_s"]] = r["price_sol_per_token"]
 
+    # A curve that had already graduated at its first reading was never a launch
+    # anyone could trade: the dev buy completed it in the create transaction.
+    instant, seen = set(), set()
+    for r in conn.execute(
+        "SELECT decision_id, status FROM candidate_path WHERE checkpoint_s > 0 ORDER BY checkpoint_s"
+    ):
+        if r["decision_id"] in seen:
+            continue
+        seen.add(r["decision_id"])
+        if r["status"] == "complete":
+            instant.add(r["decision_id"])
+
     full: dict[str, list[Series]] = {k: [] for k in journal.CURVE_KINDS}
     based: dict[str, list[Series]] = {k: [] for k in journal.CURVE_KINDS}
-    untagged_tracked = 0
+    untagged_tracked = instant_tracked = 0
     for did, pts in by_id.items():
         base = pts.get(0)
         if not base or base <= 0:
             continue
-        kind = kind_of.get(did, "sol")
+        if did in instant:
+            instant_tracked += 1
+            continue
+        kind = kind_of.get(did, "unknown")
         series = [(cp, pts[cp] / base) for cp in CHECKPOINTS if cp in pts]
         based[kind].append(series)
         if len(series) >= 5:
@@ -147,7 +166,8 @@ def build(n_paths: int = 400, n_mayhem: int = 160, mayhem_winner_cap: int = 80) 
         "window": {"first": first_seen, "last": last_seen, "rows": total, "mints": mints,
                    "recorded_hours": recorded},
         "groups": {"sol": sol, "mayhem": mayhem},
-        "excluded": {"other_quote": sum(1 for k in kind_of.values() if k == "other_quote")},
+        "excluded": {"other_quote": sum(1 for k in kind_of.values() if k == "other_quote"),
+                     "instant_graduations": instant_tracked},
         "untagged_tracked": untagged_tracked,
         # The fields a page from before the split reads, equal to the ordinary
         # group, so an old page still shows correct numbers.
@@ -195,7 +215,8 @@ def main() -> int:
         last = g["checkpoints"][-1]
         print(f"  {label:9}tracked {g['tracked']}  winners {g['winners']}  best {g['best']}x   "
               f"at +1h >=2.35x {last['ge235']}%  <=0.824x {last['le824']}%  median {last['median']}")
-    print(f"  excluded {payload['excluded']['other_quote']} tokens quoted in another asset; "
+    print(f"  excluded {payload['excluded']['other_quote']} tokens quoted in another asset, "
+          f"{payload['excluded']['instant_graduations']} that graduated before their first reading; "
           f"{payload['untagged_tracked']} tracked tokens untagged (scripts/backfill_curve_kind.py tags them)")
     return 0
 
