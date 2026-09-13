@@ -38,6 +38,7 @@ from solders.pubkey import Pubkey
 
 from bot import config as cfg
 from bot import database as db
+from bot import protocol_watch
 
 # ── Config (read lazily so tests can monkeypatch bot.config) ───────────────
 
@@ -174,6 +175,7 @@ def record_candidate(
         row["feed_curve_key"] = row["bonding_curve"]
         if row["pool"] == "pump" and row["mint"]:
             derived = curve_address(row["mint"])
+            protocol_watch.watch.observe_curve_key(row["feed_curve_key"], derived)
             if derived:
                 row["bonding_curve"] = derived
         v_sol, v_tok, sol_amt = row.get("v_sol"), row.get("v_tokens"), row.get("sol_amount")
@@ -304,19 +306,27 @@ def decode_bonding_curve(data_b64: str) -> dict[str, Any]:
     }
 
 
-async def fetch_accounts(keys: list[str], client: httpx.AsyncClient | None = None) -> list[dict | None]:
-    """getMultipleAccounts (base64) via plain JSON-RPC. Returns one entry per key (None if missing)."""
+async def fetch_accounts(keys: list[str], client: httpx.AsyncClient | None = None,
+                         data_slice: tuple[int, int] | None = None) -> list[dict | None]:
+    """
+    getMultipleAccounts (base64) via plain JSON-RPC. Returns one entry per key
+    (None if missing). data_slice=(offset, length) fetches only that part of
+    each account's data.
+    """
     if not keys:
         return []
     own = client is None
     client = client or httpx.AsyncClient(timeout=10.0)
+    opts: dict[str, Any] = {"encoding": "base64", "commitment": "confirmed"}
+    if data_slice:
+        opts["dataSlice"] = {"offset": data_slice[0], "length": data_slice[1]}
     try:
         out: list[dict | None] = []
         for i in range(0, len(keys), 100):  # RPC limit per call
             chunk = keys[i:i + 100]
             resp = await client.post(cfg.RPC_URL, json={
                 "jsonrpc": "2.0", "id": 1, "method": "getMultipleAccounts",
-                "params": [chunk, {"encoding": "base64", "commitment": "confirmed"}],
+                "params": [chunk, opts],
             })
             # Not raise_for_status(): httpx puts the full URL, API key and all,
             # into the message, and this exception is written to events.jsonl
@@ -336,22 +346,24 @@ async def fetch_accounts(keys: list[str], client: httpx.AsyncClient | None = Non
 
 # ── Path scheduler ──────────────────────────────────────────────────────────
 
-def due_work(candidates: list[dict], now: datetime | None = None) -> tuple[list[tuple[dict, int]], list[str]]:
+def due_work(candidates: list[dict], now: datetime | None = None, *, cps: list[int] | None = None,
+             grace: int | None = None, at_field: str = "seen_at") -> tuple[list[tuple[dict, int]], list[str]]:
     """
-    Given open candidates (with seen_at, done_checkpoints), return
+    Given open candidates (with at_field, done_checkpoints), return
     (work, finished) where work = [(candidate, checkpoint_s)] for checkpoints
     that are due and unrecorded, and finished = decision_ids with nothing left.
-    A checkpoint missed by more than PATH_GRACE_SECONDS is skipped, not
-    back-filled, so the observation time stays honest.
+    A checkpoint missed by more than the grace is skipped, not back-filled, so
+    the observation time stays honest. Defaults are the curve schedule;
+    bot.pools passes its own, clocked from graduation instead of launch.
     """
     now = now or _utcnow()
-    cps = checkpoints()
-    grace = int(getattr(cfg, "PATH_GRACE_SECONDS", 120))
+    cps = cps or checkpoints()
+    grace = int(getattr(cfg, "PATH_GRACE_SECONDS", 120)) if grace is None else grace
     work: list[tuple[dict, int]] = []
     finished: list[str] = []
     for c in candidates:
         try:
-            seen = datetime.fromisoformat(str(c["seen_at"]).replace("Z", "+00:00").replace("+00:00", ""))
+            seen = datetime.fromisoformat(str(c[at_field]).replace("Z", "+00:00").replace("+00:00", ""))
         except Exception:
             finished.append(c["decision_id"]); continue
         age = (now - seen).total_seconds()
@@ -384,6 +396,7 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
             accounts = None
         if accounts is not None:
             kinds: dict[str, tuple[str, bool | None]] = {}
+            graduated: list[tuple[str, str]] = []
             rows: list[dict[str, Any]] = []
             for (c, cp), acct in zip(work, accounts):
                 row: dict[str, Any] = {
@@ -397,7 +410,9 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
                         owner = acct.get("owner")
                         if owner is not None and owner != PUMP_PROGRAM:
                             raise ValueError(f"account not owned by the pump program: {owner}")
+                        protocol_watch.watch.observe_account(base64.b64decode(acct["data"][0]))
                         dec = decode_bonding_curve(acct["data"][0])
+                        protocol_watch.watch.observe_reserves(dec)
                         if max(dec["v_sol_lamports"], dec["v_tokens_raw"],
                                dec["real_sol_lamports"], dec["real_tokens_raw"]) > SQLITE_MAX_INT:
                             raise ValueError("reserve exceeds a signed 64-bit integer")
@@ -411,6 +426,10 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
                         # Quote mint and Mayhem flag are fixed at creation: record them once.
                         if c.get("curve_quote") is None and dec["quote_mint"] is not None:
                             kinds[c["decision_id"]] = (dec["quote_mint"], dec["is_mayhem"])
+                        # An ordinary curve that completed has a PumpSwap pool now;
+                        # bot.pools follows it from here (see mark_graduated).
+                        if dec["complete"] and dec["quote_mint"] == QUOTE_SOL and not dec["is_mayhem"]:
+                            graduated.append((observed_at, c["decision_id"]))
                     except Exception as e:
                         row["status"] = "error"; row["error"] = str(e)[:200]
                 rows.append(row)
@@ -428,6 +447,12 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
                 except Exception as e:
                     stats["errors"] += 1
                     emit("path_tag_error", err=f"{type(e).__name__}: {e}"[:200], n=len(kinds))
+            if graduated:
+                try:
+                    await asyncio.to_thread(db.mark_graduated, graduated)
+                except Exception as e:
+                    stats["errors"] += 1
+                    emit("path_graduation_error", err=f"{type(e).__name__}: {e}"[:200], n=len(graduated))
     if finished:
         db.mark_path_done(finished)
         stats["finished"] = len(finished)

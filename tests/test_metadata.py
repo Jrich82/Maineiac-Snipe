@@ -208,6 +208,26 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TestGateway(unittest.TestCase):
+    def test_ipfs_documents_are_fetched_from_the_configured_gateway(self):
+        from bot import config as cfg
+        from bot import metadata
+        old = getattr(cfg, "METADATA_IPFS_GATEWAY", "")
+        cfg.METADATA_IPFS_GATEWAY = "https://pump.mypinata.cloud/ipfs"
+        try:
+            self.assertEqual(metadata.fetch_url("https://ipfs.io/ipfs/QmAbc123"),
+                             "https://pump.mypinata.cloud/ipfs/QmAbc123")
+            self.assertEqual(metadata.fetch_url("https://gateway.pinata.cloud/ipfs/bafy1/meta.json"),
+                             "https://pump.mypinata.cloud/ipfs/bafy1/meta.json")
+            # other hosts, and non-IPFS paths, are left alone
+            self.assertEqual(metadata.fetch_url("https://arweave.net/xyz"), "https://arweave.net/xyz")
+            self.assertEqual(metadata.fetch_url("https://ipfs.io/api/v0"), "https://ipfs.io/api/v0")
+            cfg.METADATA_IPFS_GATEWAY = ""
+            self.assertEqual(metadata.fetch_url("https://ipfs.io/ipfs/QmAbc123"), "https://ipfs.io/ipfs/QmAbc123")
+        finally:
+            cfg.METADATA_IPFS_GATEWAY = old
+
+
 class TestRateLimiting(unittest.TestCase):
     """
     A 429 is a statement about us, not about the document. Storing it as a
@@ -223,9 +243,15 @@ class TestRateLimiting(unittest.TestCase):
         db.DB_PATH = Path(cls._tmp.name) / "rl.db"
         db._schema_ready.clear()
         db.init_db()
+        # These tests are about hosts as named; the gateway rewrite is tested on its own.
+        from bot import config as cfg
+        cls._gateway = getattr(cfg, "METADATA_IPFS_GATEWAY", "")
+        cfg.METADATA_IPFS_GATEWAY = ""
 
     @classmethod
     def tearDownClass(cls):
+        from bot import config as cfg
+        cfg.METADATA_IPFS_GATEWAY = cls._gateway
         cls._tmp.cleanup()
 
     def setUp(self):

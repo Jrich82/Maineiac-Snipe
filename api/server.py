@@ -102,6 +102,12 @@ async def lifespan(app: FastAPI):
 
     from bot.metadata import run_metadata_logger
     tasks.append(asyncio.create_task(run_metadata_logger(), name="metadata"))
+
+    from bot.protocol_watch import run_protocol_watch
+    tasks.append(asyncio.create_task(run_protocol_watch(), name="protocol"))
+
+    from bot.pools import run_pool_logger
+    tasks.append(asyncio.create_task(run_pool_logger(), name="pools"))
     app.state.tasks = tasks
 
     from bot.limits import get_state as _limits_state
@@ -277,6 +283,20 @@ def toggle_bot(body: BotToggle):
     """Pause or resume the bot (blocks auto-snipes and copy buys when paused)."""
     state.set_active(body.active)
     return {"active": body.active}
+
+
+@app.post("/admin/exit")
+async def admin_exit():
+    """
+    Exit the process. The launcher (scripts/install_task.ps1) starts it again
+    30 seconds later on whatever code is on disk, which is how a deploy happens
+    without an elevated shell: the task runs under S4U, and nothing short of an
+    administrator can stop its processes from outside.
+    """
+    import os
+    state.log("WARN", "Exit requested via API; the launcher restarts the bot in 30s")
+    asyncio.get_running_loop().call_later(0.5, os._exit, 0)
+    return {"exiting": True}
 
 
 @app.post("/snipe")

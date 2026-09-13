@@ -173,13 +173,34 @@ API_ALLOWED_HOSTS = [
 # bonding-curve account (see bot/journal.py). Records only; never trades.
 JOURNAL_ENABLED = os.getenv("JOURNAL_ENABLED", "true").lower() == "true"
 JOURNAL_DIR = os.getenv("JOURNAL_DIR", "")  # default: data/journal
-PATH_CHECKPOINTS_SECONDS = os.getenv("PATH_CHECKPOINTS_SECONDS", "30,60,300,900,3600")
+# Twelve readings in the first hour. The original five (30, 60, 300, 900, 3600)
+# are a subset, so older tokens and the published chart line up. By 5 minutes
+# 84% of the hour's losers are already below the stop; 75% of curves see no
+# trade after 15 minutes. Calls do not scale with readings: one
+# getMultipleAccounts per tick covers every checkpoint due.
+PATH_CHECKPOINTS_SECONDS = os.getenv("PATH_CHECKPOINTS_SECONDS", "10,20,30,45,60,120,180,300,600,900,1800,3600")
 PATH_LOG_SAMPLE_RATE = float(os.getenv("PATH_LOG_SAMPLE_RATE", "1.0"))  # fraction of non-sniped candidates tracked
 PATH_TICK_SECONDS = int(os.getenv("PATH_TICK_SECONDS", "5"))
 PATH_GRACE_SECONDS = int(os.getenv("PATH_GRACE_SECONDS", "120"))
-PATH_LOG_MAX_OPEN = int(os.getenv("PATH_LOG_MAX_OPEN", "2000"))
+# Open candidates considered per tick, oldest first so a launch always retires.
+# Peak open count seen is 1,840; a cap below that starves the NEWEST launches of
+# their early readings, which are the ones that matter.
+PATH_LOG_MAX_OPEN = int(os.getenv("PATH_LOG_MAX_OPEN", "6000"))
 # One log line per launch seen. Off by default: it was three quarters of bot.log.
 LOG_EVERY_LAUNCH = os.getenv("LOG_EVERY_LAUNCH", "false").lower() == "true"
+
+# bot/pools.py: a graduate's PumpSwap pool is read at these ages after
+# graduation. Grace is wider than the curve's because the checkpoints are
+# hours apart and a 15-second tick has nothing to gain from being strict.
+POOL_CHECKPOINTS_SECONDS = os.getenv("POOL_CHECKPOINTS_SECONDS", "300,900,3600,14400,86400")
+POOL_TICK_SECONDS = int(os.getenv("POOL_TICK_SECONDS", "15"))
+POOL_GRACE_SECONDS = int(os.getenv("POOL_GRACE_SECONDS", "300"))
+POOL_LOG_MAX_OPEN = int(os.getenv("POOL_LOG_MAX_OPEN", "2000"))
+
+# bot/protocol_watch.py: how often to re-read the pump Global config and both
+# programs' upgrade records. Drift on any read the bot already makes is checked
+# for free; this is only for changes that show up nowhere else.
+PROTOCOL_POLL_SECONDS = int(os.getenv("PROTOCOL_POLL_SECONDS", "600"))
 
 # Ops tasks registered by scripts/install_task.ps1.
 # scripts/probe_health.py runs every 5 minutes and, while GET /health says ok,
@@ -217,6 +238,9 @@ METADATA_CONCURRENCY = int(os.getenv("METADATA_CONCURRENCY", "4"))
 METADATA_PER_HOST = int(os.getenv("METADATA_PER_HOST", "2"))
 METADATA_HOST_DELAY_SECONDS = float(os.getenv("METADATA_HOST_DELAY_SECONDS", "0.35"))
 METADATA_TIMEOUT_SECONDS = float(os.getenv("METADATA_TIMEOUT_SECONDS", "12"))
+# IPFS documents are fetched from here instead of the public gateway the launch
+# names (ipfs.io rate-limits half of everything). Empty = fetch the uri as given.
+METADATA_IPFS_GATEWAY = os.getenv("METADATA_IPFS_GATEWAY", "https://pump.mypinata.cloud/ipfs")
 
 # Live execution settlement (bot/settlement.py)
 CONFIRM_TIMEOUT_SECONDS = float(os.getenv("CONFIRM_TIMEOUT_SECONDS", "30"))   # bounded wait per tx

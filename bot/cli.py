@@ -13,6 +13,7 @@ Commands
   sweep        Exit-rule sweep: python -m bot.sweep (accepts its flags)
   verify       Live check of the bonding-curve decoder (needs RPC access)
   token        Where the API token lives; --show prints it
+  restart      Exit the running bot; the scheduled task's launcher restarts it on the current code
   metadata     Backfill token metadata (socials) from each launch's uri
   telegram     Set up Telegram alerts: validates the token, finds your chat id, sends a test
   wipe-sim     Delete sim_replay rows from the journal/learner
@@ -424,6 +425,27 @@ def cmd_token(args) -> int:
     return 0
 
 
+def cmd_restart(args) -> int:
+    """Ask the running bot to exit; the scheduled task's launcher starts it again on the current code."""
+    import httpx
+    from bot import config as cfg
+    from bot.database import DB_DIR as _dd
+    token_file = _dd / "api_token"
+    token = cfg.API_TOKEN or (token_file.read_text().strip() if token_file.exists() else "")
+    if not token:
+        _print("No API token found; the bot has not started yet."); return 1
+    base = f"http://{API_HOST}:{args.port}"
+    try:
+        with httpx.Client(timeout=5) as c:
+            r = c.post(f"{base}/admin/exit", headers={"Authorization": f"Bearer {token}"}, json={})
+    except Exception as e:
+        _print(f"Bot API not reachable at {base} ({e})"); return 1
+    if r.status_code != 200:
+        _print(f"Restart refused: HTTP {r.status_code} {r.text[:200]}"); return 1
+    _print("Exit accepted. The launcher restarts the bot in about 30 seconds; check with: maineiac status")
+    return 0
+
+
 def cmd_summary(args) -> int:
     from bot.journal import main
     return main(args.rest)
@@ -526,6 +548,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=API_PORT); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_status)
 
     p = sub.add_parser("token", help="where the API token lives"); p.add_argument("--show", action="store_true"); p.set_defaults(fn=cmd_token)
+    p = sub.add_parser("restart", help="exit the running bot so its launcher restarts it on the current code")
+    p.add_argument("--port", type=int, default=API_PORT); p.set_defaults(fn=cmd_restart)
     p = sub.add_parser("summary", help="journal base rate (flags pass through)"); p.set_defaults(fn=cmd_summary, passthrough=True)
     p = sub.add_parser("sweep", help="exit-rule sweep (flags pass through)"); p.set_defaults(fn=cmd_sweep, passthrough=True)
     p = sub.add_parser("verify", help="live check of the curve decoder"); p.set_defaults(fn=cmd_verify, passthrough=True)

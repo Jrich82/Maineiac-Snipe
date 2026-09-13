@@ -277,7 +277,29 @@ def init_db():
     # The kind of curve the token trades on, read from its curve account by the
     # path logger (bot.journal.decode_bonding_curve). NULL = not read yet.
     _ensure_columns(cursor, "decisions", {"curve_quote": "TEXT", "curve_mayhem": "INTEGER",
-                                          "feed_curve_key": "TEXT"})
+                                          "feed_curve_key": "TEXT",
+                                          # set when an ordinary curve is seen complete; bot.pools
+                                          # then follows the PumpSwap pool until pool_done
+                                          "graduated_at": "TEXT", "pool_done": "INTEGER DEFAULT 0"})
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_decisions_pool ON decisions(graduated_at, pool_done)")
+
+    # What a graduate does after it leaves the curve: the PumpSwap pool's
+    # reserves at fixed ages after graduation. checkpoint_s counts from
+    # decisions.graduated_at, not from launch.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS graduation_path (
+            decision_id TEXT NOT NULL,
+            checkpoint_s INTEGER NOT NULL,
+            observed_at TEXT NOT NULL,
+            status TEXT NOT NULL,          -- ok | missing | error
+            base_raw INTEGER,
+            quote_lamports INTEGER,
+            virtual_quote_lamports INTEGER,
+            price_sol_per_token REAL,
+            error TEXT DEFAULT '',
+            PRIMARY KEY (decision_id, checkpoint_s)
+        )
+    """)
 
     # Forward price path: one row per (candidate, checkpoint), read from the
     # bonding-curve account. checkpoint_s = 0 is the PumpPortal message itself.
@@ -1083,7 +1105,7 @@ def get_open_path_candidates(limit: int = 500) -> list[dict]:
     """Candidates still being tracked, with the checkpoints already recorded."""
     conn = _get_connection()
     rows = conn.execute(
-        """SELECT decision_id, mint, bonding_curve, seen_at, curve_quote FROM decisions
+        """SELECT decision_id, mint, bonding_curve, seen_at, curve_quote, curve_mayhem FROM decisions
            WHERE track_path = 1 AND path_done = 0 AND bonding_curve != ''
            ORDER BY seen_at ASC LIMIT ?""",
         (int(limit),),
@@ -1160,6 +1182,99 @@ def set_derived_curves(pairs: list[tuple[str, str]]) -> None:
     )
     conn.commit()
     conn.close()
+
+
+# ── Graduates: the PumpSwap pool after the curve ───────────
+
+def mark_graduated(pairs: list[tuple[str, str]]) -> None:
+    """(observed_at, decision_id): the first reading that found the curve complete."""
+    if not pairs:
+        return
+    conn = _get_connection()
+    conn.executemany("UPDATE decisions SET graduated_at = ? WHERE decision_id = ? AND graduated_at IS NULL", pairs)
+    conn.commit()
+    conn.close()
+
+
+def tag_recent_graduations(max_age_s: int) -> int:
+    """
+    Give ordinary graduates already in the journal a graduated_at, when their
+    first complete reading is recent enough that pool checkpoints still lie
+    ahead. Run once at startup so a restart, or the first deploy of bot.pools,
+    does not lose the graduates of the last day. Returns how many were tagged.
+    """
+    conn = _get_connection()
+    cur = conn.execute(
+        """UPDATE decisions SET graduated_at = (
+               SELECT MIN(p.observed_at) FROM candidate_path p
+               WHERE p.decision_id = decisions.decision_id AND p.status = 'complete' AND p.checkpoint_s > 0)
+           WHERE graduated_at IS NULL AND curve_quote = 'SOL' AND COALESCE(curve_mayhem, 0) = 0
+             AND (SELECT MIN(p.observed_at) FROM candidate_path p
+                  WHERE p.decision_id = decisions.decision_id AND p.status = 'complete' AND p.checkpoint_s > 0)
+                 >= strftime('%Y-%m-%dT%H:%M:%f', 'now', ?)""",
+        (f"-{int(max_age_s)} seconds",),
+    )
+    n = cur.rowcount
+    conn.commit()
+    conn.close()
+    return n
+
+
+def get_open_pool_candidates(limit: int = 2000) -> list[dict]:
+    """Graduates still being followed, with the pool checkpoints already recorded."""
+    conn = _get_connection()
+    rows = conn.execute(
+        """SELECT decision_id, mint, graduated_at FROM decisions
+           WHERE graduated_at IS NOT NULL AND pool_done = 0
+           ORDER BY graduated_at ASC LIMIT ?""",
+        (int(limit),),
+    ).fetchall()
+    out = [dict(r) for r in rows]
+    if out:
+        ids = [r["decision_id"] for r in out]
+        placeholders = ",".join("?" * len(ids))
+        done = conn.execute(
+            f"SELECT decision_id, checkpoint_s FROM graduation_path WHERE decision_id IN ({placeholders})", ids,
+        ).fetchall()
+        by_id: dict[str, set[int]] = {}
+        for d in done:
+            by_id.setdefault(d["decision_id"], set()).add(int(d["checkpoint_s"]))
+        for r in out:
+            r["done_checkpoints"] = sorted(by_id.get(r["decision_id"], set()))
+    conn.close()
+    return out
+
+
+def insert_pool_points(rows: list[dict]) -> None:
+    if not rows:
+        return
+    cols = list(rows[0].keys())
+    conn = _get_connection()
+    conn.executemany(
+        f"INSERT OR REPLACE INTO graduation_path ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+        [[r[c] for c in cols] for r in rows],
+    )
+    conn.commit()
+    conn.close()
+
+
+def mark_pool_done(decision_ids: list[str]) -> None:
+    if not decision_ids:
+        return
+    conn = _get_connection()
+    placeholders = ",".join("?" * len(decision_ids))
+    conn.execute(f"UPDATE decisions SET pool_done = 1 WHERE decision_id IN ({placeholders})", decision_ids)
+    conn.commit()
+    conn.close()
+
+
+def get_graduation_path(decision_id: str) -> list[dict]:
+    conn = _get_connection()
+    rows = conn.execute(
+        "SELECT * FROM graduation_path WHERE decision_id = ? ORDER BY checkpoint_s", (decision_id,)
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
 
 
 def set_graduation_prices(price: float) -> int:

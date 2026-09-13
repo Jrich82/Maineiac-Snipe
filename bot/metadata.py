@@ -81,7 +81,7 @@ async def fetch_one(uri: str, client: httpx.AsyncClient) -> dict[str, Any]:
     re-queued on every pass — `status` carries what went wrong.
     """
     try:
-        r = await client.get(uri, timeout=cfg.METADATA_TIMEOUT_SECONDS,
+        r = await client.get(fetch_url(uri), timeout=cfg.METADATA_TIMEOUT_SECONDS,
                              follow_redirects=True)
     except Exception as e:
         return _row(uri, "unreachable", error=f"{type(e).__name__}: {e}")
@@ -96,6 +96,29 @@ async def fetch_one(uri: str, client: httpx.AsyncClient) -> dict[str, Any]:
     if not isinstance(doc, dict):
         return _row(uri, "bad_json", http_status=r.status_code)
     return _row(uri, "ok", http_status=r.status_code, doc=doc)
+
+
+def fetch_url(uri: str) -> str:
+    """
+    Where to actually fetch a document from. The row stays keyed by the uri the
+    launch carried; only the request goes elsewhere.
+
+    Two thirds of launches point at ipfs.io, which answered 429 to about half
+    of everything asked of it and cost 14,000 documents in the first three days.
+    pump.fun's own pinata gateway serves the same content and answered every
+    retry. Any IPFS path is sent there; other hosts are left alone.
+    """
+    gateway = str(getattr(cfg, "METADATA_IPFS_GATEWAY", "")).rstrip("/")
+    if not gateway:
+        return uri
+    marker = "/ipfs/"
+    host = _host(uri)
+    if host in IPFS_HOSTS and marker in uri:
+        return gateway + uri[uri.index(marker) + len(marker) - 1:]
+    return uri
+
+
+IPFS_HOSTS = {"ipfs.io", "gateway.ipfs.io", "cloudflare-ipfs.com", "gateway.pinata.cloud"}
 
 
 def _host(uri: str) -> str:
@@ -131,7 +154,7 @@ async def fetch_batch(uris: list[str], *, concurrency: int | None = None) -> dic
     async with httpx.AsyncClient(transport=HTTP_TRANSPORT,
                                  headers={"accept": "application/json"}) as client:
         async def one(u: str) -> None:
-            h = _host(u)
+            h = _host(fetch_url(u))     # budget the host actually asked, not the one named
             if h in backed_off:
                 return                      # left pending; the next pass retries it
             sem = host_sems.setdefault(h, asyncio.Semaphore(per_host))
