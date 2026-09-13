@@ -108,6 +108,9 @@ async def lifespan(app: FastAPI):
 
     from bot.pools import run_pool_logger
     tasks.append(asyncio.create_task(run_pool_logger(), name="pools"))
+
+    from bot.early_trades import run_early_trades_logger
+    tasks.append(asyncio.create_task(run_early_trades_logger(), name="early_trades"))
     app.state.tasks = tasks
 
     from bot.limits import get_state as _limits_state

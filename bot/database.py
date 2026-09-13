@@ -280,8 +280,35 @@ def init_db():
                                           "feed_curve_key": "TEXT",
                                           # set when an ordinary curve is seen complete; bot.pools
                                           # then follows the PumpSwap pool until pool_done
-                                          "graduated_at": "TEXT", "pool_done": "INTEGER DEFAULT 0"})
+                                          "graduated_at": "TEXT", "pool_done": "INTEGER DEFAULT 0",
+                                          # bot.early_trades: NULL = not selected, due, done, error
+                                          "early_trades": "TEXT"})
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_decisions_pool ON decisions(graduated_at, pool_done)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_decisions_early ON decisions(early_trades)")
+
+    # Who traded a launch in its first minute, from the curve's transactions.
+    # One row per selected launch (bot.early_trades); the raw trades are
+    # reduced to counts because that is what the question needs.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS early_trades (
+            decision_id TEXT PRIMARY KEY,
+            fetched_at TEXT NOT NULL,
+            window_s INTEGER NOT NULL,
+            status TEXT NOT NULL,          -- ok | error
+            n_tx INTEGER,                  -- transactions read inside the window
+            truncated INTEGER DEFAULT 0,   -- 1 when the window held more than we read
+            create_slot INTEGER,
+            n_trades INTEGER, n_buys INTEGER, n_sells INTEGER,
+            n_unique_buyers INTEGER,
+            n_create_slot_buys INTEGER,    -- buys by others in the create slot: bundled with the launch
+            n_first_5s_buys INTEGER,
+            sol_in REAL, sol_out REAL,
+            top_buyer_share REAL,          -- largest buyer's share of sol_in
+            dev_sell_at_s REAL,            -- first sell by the creator, seconds after launch
+            first_buy_at_s REAL,           -- first buy by anyone but the creator
+            error TEXT DEFAULT ''
+        )
+    """)
 
     # What a graduate does after it leaves the curve: the PumpSwap pool's
     # reserves at fixed ages after graduation. checkpoint_s counts from
@@ -1105,7 +1132,10 @@ def get_open_path_candidates(limit: int = 500) -> list[dict]:
     """Candidates still being tracked, with the checkpoints already recorded."""
     conn = _get_connection()
     rows = conn.execute(
-        """SELECT decision_id, mint, bonding_curve, seen_at, curve_quote, curve_mayhem FROM decisions
+        """SELECT decision_id, mint, bonding_curve, seen_at, curve_quote, curve_mayhem, early_trades,
+                  (SELECT price_sol_per_token FROM candidate_path p
+                   WHERE p.decision_id = decisions.decision_id AND p.checkpoint_s = 0) AS launch_price
+           FROM decisions
            WHERE track_path = 1 AND path_done = 0 AND bonding_curve != ''
            ORDER BY seen_at ASC LIMIT ?""",
         (int(limit),),
@@ -1275,6 +1305,51 @@ def get_graduation_path(decision_id: str) -> list[dict]:
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+# ── Early trades: the first minute, from the chain ─────────
+
+def mark_early_trades_due(decision_ids: list[str]) -> None:
+    if not decision_ids:
+        return
+    conn = _get_connection()
+    placeholders = ",".join("?" * len(decision_ids))
+    conn.execute(f"UPDATE decisions SET early_trades = 'due' WHERE decision_id IN ({placeholders}) "
+                 "AND early_trades IS NULL", decision_ids)
+    conn.commit()
+    conn.close()
+
+
+def get_early_trades_due(older_than: str, limit: int = 10) -> list[dict]:
+    """Selected launches old enough that their first minute is complete."""
+    conn = _get_connection()
+    rows = conn.execute(
+        """SELECT decision_id, mint, bonding_curve, seen_at, trader_public_key FROM decisions
+           WHERE early_trades = 'due' AND seen_at <= ? ORDER BY seen_at ASC LIMIT ?""",
+        (older_than, int(limit)),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def save_early_trades(row: dict) -> None:
+    cols = list(row.keys())
+    conn = _get_connection()
+    conn.execute(
+        f"INSERT OR REPLACE INTO early_trades ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+        [row[c] for c in cols],
+    )
+    conn.execute("UPDATE decisions SET early_trades = ? WHERE decision_id = ?",
+                 ("done" if row["status"] == "ok" else "error", row["decision_id"]))
+    conn.commit()
+    conn.close()
+
+
+def get_early_trades(decision_id: str) -> dict | None:
+    conn = _get_connection()
+    row = conn.execute("SELECT * FROM early_trades WHERE decision_id = ?", (decision_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
 
 
 def set_graduation_prices(price: float) -> int:

@@ -397,6 +397,9 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
         if accounts is not None:
             kinds: dict[str, tuple[str, bool | None]] = {}
             graduated: list[tuple[str, str]] = []
+            early: list[str] = []
+            early_ratio = float(getattr(cfg, "EARLY_TRADES_MIN_RATIO", 1.5))
+            early_cps = {int(x) for x in str(getattr(cfg, "EARLY_TRADES_AT_CHECKPOINTS", "30,45,60")).split(",") if x.strip()}
             rows: list[dict[str, Any]] = []
             for (c, cp), acct in zip(work, accounts):
                 row: dict[str, Any] = {
@@ -430,6 +433,14 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
                         # bot.pools follows it from here (see mark_graduated).
                         if dec["complete"] and dec["quote_mint"] == QUOTE_SOL and not dec["is_mayhem"]:
                             graduated.append((observed_at, c["decision_id"]))
+                        # An ordinary launch already well up in its first minute: the
+                        # cohort that holds most eventual graduates and seven times as
+                        # many dumps. bot.early_trades reads who was buying.
+                        if (cp in early_cps and c.get("early_trades") is None and early_ratio > 0
+                                and dec["price_sol_per_token"] and c.get("launch_price")
+                                and dec["quote_mint"] == QUOTE_SOL and not dec["is_mayhem"]
+                                and dec["price_sol_per_token"] / c["launch_price"] >= early_ratio):
+                            early.append(c["decision_id"])
                     except Exception as e:
                         row["status"] = "error"; row["error"] = str(e)[:200]
                 rows.append(row)
@@ -453,6 +464,12 @@ async def path_tick(client: httpx.AsyncClient | None = None) -> dict[str, int]:
                 except Exception as e:
                     stats["errors"] += 1
                     emit("path_graduation_error", err=f"{type(e).__name__}: {e}"[:200], n=len(graduated))
+            if early:
+                try:
+                    await asyncio.to_thread(db.mark_early_trades_due, early)
+                except Exception as e:
+                    stats["errors"] += 1
+                    emit("path_early_mark_error", err=f"{type(e).__name__}: {e}"[:200], n=len(early))
     if finished:
         db.mark_path_done(finished)
         stats["finished"] = len(finished)

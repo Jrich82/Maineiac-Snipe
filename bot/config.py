@@ -197,6 +197,18 @@ POOL_TICK_SECONDS = int(os.getenv("POOL_TICK_SECONDS", "15"))
 POOL_GRACE_SECONDS = int(os.getenv("POOL_GRACE_SECONDS", "300"))
 POOL_LOG_MAX_OPEN = int(os.getenv("POOL_LOG_MAX_OPEN", "2000"))
 
+# bot/early_trades.py: which launches get their first minute of trades read
+# from the chain, and how much of it. Selection: an ordinary launch at or above
+# EARLY_TRADES_MIN_RATIO times its launch price at one of these checkpoints
+# (0 disables). About 5% of launches qualify; each costs one signature call and
+# up to EARLY_TRADES_MAX_TX transaction reads.
+EARLY_TRADES_MIN_RATIO = float(os.getenv("EARLY_TRADES_MIN_RATIO", "1.5"))
+EARLY_TRADES_AT_CHECKPOINTS = os.getenv("EARLY_TRADES_AT_CHECKPOINTS", "30,45,60")
+EARLY_TRADES_WINDOW_SECONDS = int(os.getenv("EARLY_TRADES_WINDOW_SECONDS", "60"))
+EARLY_TRADES_MAX_TX = int(os.getenv("EARLY_TRADES_MAX_TX", "120"))
+EARLY_TRADES_PER_TICK = int(os.getenv("EARLY_TRADES_PER_TICK", "6"))
+EARLY_TRADES_TICK_SECONDS = int(os.getenv("EARLY_TRADES_TICK_SECONDS", "15"))
+
 # bot/protocol_watch.py: how often to re-read the pump Global config and both
 # programs' upgrade records. Drift on any read the bot already makes is checked
 # for free; this is only for changes that show up nowhere else.
