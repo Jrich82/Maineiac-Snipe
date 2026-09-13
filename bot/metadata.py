@@ -44,6 +44,12 @@ HTTP_TRANSPORT: httpx.AsyncBaseTransport | None = None
 SOCIAL_FIELDS = ("twitter", "telegram", "website")
 MAX_FIELD = 300
 
+# 429 and 5xx mean "come back later", not "this document does not exist". They
+# are stored under their own status so the queue keeps offering them; storing
+# them as http_error marked 1,158 perfectly good ipfs.io documents permanently
+# dead in one impatient backfill.
+TRANSIENT = "rate_limited"
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
@@ -79,6 +85,8 @@ async def fetch_one(uri: str, client: httpx.AsyncClient) -> dict[str, Any]:
                              follow_redirects=True)
     except Exception as e:
         return _row(uri, "unreachable", error=f"{type(e).__name__}: {e}")
+    if r.status_code == 429 or r.status_code >= 500:
+        return _row(uri, TRANSIENT, http_status=r.status_code)
     if r.status_code >= 400:
         return _row(uri, "http_error", http_status=r.status_code)
     try:
@@ -90,25 +98,60 @@ async def fetch_one(uri: str, client: httpx.AsyncClient) -> dict[str, Any]:
     return _row(uri, "ok", http_status=r.status_code, doc=doc)
 
 
+def _host(uri: str) -> str:
+    from urllib.parse import urlparse
+    try:
+        return urlparse(uri).netloc.lower()
+    except Exception:
+        return ""
+
+
 async def fetch_batch(uris: list[str], *, concurrency: int | None = None) -> dict[str, int]:
-    """Fetch a batch with bounded concurrency, saving each result as it lands."""
+    """
+    Fetch a batch, saving each result as it lands.
+
+    Concurrency is bounded per host, not just overall. These documents are
+    heavily concentrated on a handful of public gateways — about two thirds sit
+    on ipfs.io — so a global limit of five is five simultaneous requests to one
+    stranger's free service, and it earns exactly the 429s it deserves. Each
+    host also gets a short delay between requests, and a host that answers 429
+    is dropped for the rest of the batch rather than hammered further.
+    """
     if not uris:
-        return {"fetched": 0, "ok": 0, "failed": 0}
-    limit = concurrency or int(getattr(cfg, "METADATA_CONCURRENCY", 5))
-    sem = asyncio.Semaphore(max(1, limit))
-    stats = {"fetched": 0, "ok": 0, "failed": 0}
+        return {"fetched": 0, "ok": 0, "failed": 0, "rate_limited": 0}
+    limit = concurrency or int(getattr(cfg, "METADATA_CONCURRENCY", 4))
+    per_host = max(1, int(getattr(cfg, "METADATA_PER_HOST", 2)))
+    pause = float(getattr(cfg, "METADATA_HOST_DELAY_SECONDS", 0.35))
+
+    overall = asyncio.Semaphore(max(1, limit))
+    host_sems: dict[str, asyncio.Semaphore] = {}
+    backed_off: set[str] = set()
+    stats = {"fetched": 0, "ok": 0, "failed": 0, "rate_limited": 0}
 
     async with httpx.AsyncClient(transport=HTTP_TRANSPORT,
                                  headers={"accept": "application/json"}) as client:
         async def one(u: str) -> None:
-            async with sem:
+            h = _host(u)
+            if h in backed_off:
+                return                      # left pending; the next pass retries it
+            sem = host_sems.setdefault(h, asyncio.Semaphore(per_host))
+            async with overall, sem:
                 row = await fetch_one(u, client)
+                if row["status"] == TRANSIENT:
+                    backed_off.add(h)
                 try:
                     db.save_metadata(row)
                 except Exception:
                     return
                 stats["fetched"] += 1
-                stats["ok" if row["status"] == "ok" else "failed"] += 1
+                if row["status"] == "ok":
+                    stats["ok"] += 1
+                elif row["status"] == TRANSIENT:
+                    stats["rate_limited"] += 1
+                else:
+                    stats["failed"] += 1
+                if pause:
+                    await asyncio.sleep(pause)
         await asyncio.gather(*(one(u) for u in uris), return_exceptions=True)
     return stats
 
@@ -138,7 +181,7 @@ async def run_metadata_logger():
             if pending:
                 st = await fetch_batch(pending)
                 health.beat("metadata", f"fetched={st['fetched']} ok={st['ok']}")
-                if st["failed"]:
+                if st["failed"] or st["rate_limited"]:
                     state.log("INFO", f"Token metadata: {st}")
             else:
                 health.beat("metadata", "idle — nothing pending")
