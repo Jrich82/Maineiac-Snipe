@@ -69,7 +69,9 @@ if ($Uninstall) {
         $env:PYTHONPATH = $repo
         $py = Join-Path $repo '.venv\Scripts\python.exe'
         if (Test-Path $py) {
-            $dd = & $py -c 'import bot.config; from bot.database import DB_DIR; print(DB_DIR)'
+            Push-Location $repo
+            try { $dd = & $py -c 'import bot.config; from bot.database import DB_DIR; print(DB_DIR)' }
+            finally { Pop-Location }
             $rb = Join-Path "$dd".Trim() 'run-bot.cmd'
             if (Test-Path $rb) { Remove-Item $rb -Force; Write-Host "Removed $rb." }
         }
@@ -95,7 +97,12 @@ if (-not (Test-Path $python)) {
 # bot.config is imported first because it is what calls load_dotenv() - importing
 # bot.database alone would miss a DATA_DIR set in .env and log to the wrong place.
 $env:PYTHONPATH = $repo
-$dataDir = & $python -c 'import bot.config; from bot.database import DB_DIR; print(DB_DIR)'
+# From the repo: `python -c` looks for .env in the current directory, and an
+# elevated shell starts in system32, which put the log and launcher under
+# <repo>\data instead of DATA_DIR.
+Push-Location $repo
+try { $dataDir = & $python -c 'import bot.config; from bot.database import DB_DIR; print(DB_DIR)' }
+finally { Pop-Location }
 if (-not $dataDir) { throw "Could not resolve the data directory. Run 'maineiac doctor' first." }
 $dataDir = "$dataDir".Trim()
 New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
