@@ -2,19 +2,27 @@
 
 A Solana memecoin trading bot with a pump.fun scanner, paper trading, hard loss caps, an on-chain-confirmed live path, a decision journal, and a React dashboard. It is also the subject of a five-agent code review whose findings and fixes are tracked in [`REVIEW.md`](REVIEW.md).
 
+New here, or picking this up after a break? Start with [`HANDOFF.md`](HANDOFF.md).
+
 ## Status
 
-Honest state of the repo as of the loop-liveness branch (2026-09-07). Read this before the feature table below.
+Honest state of the repo as of 2026-09-22 (`main` at `601b91e`). Read this before the feature table below.
 
-**Works, and is covered by offline tests (181 tests, run in GitHub Actions on every push)**
+**Works, and is covered by offline tests (279 tests, run in GitHub Actions on every push)**
 
 - Paper trading with the dual live gate (`PAPER_MODE=false` **and** `CONFIRM_LIVE=YES` are both required for real funds). Paper refuses to buy or sell when Jupiter has no route instead of inventing a fill.
 - Hard loss caps on every buy from every source: per-buy, total exposure, and daily realized loss. They cannot be disabled by env.
 - API request gate: Host allow-list, JSON-only mutations, bearer token on every POST/DELETE. The form-post CSRF and DNS-rebinding paths found in the review are closed.
-- Journal: one `decisions` row per candidate seen (bought or not) with the raw PumpPortal fields, plus the bonding-curve price at +30s, +1m, +5m, +15m, +60m for every tracked candidate. `python -m bot.journal --summary` gives the base rate any entry rule must beat.
+- Journal: one `decisions` row per candidate seen (bought or not) with the raw PumpPortal fields, plus the bonding-curve price at twelve checkpoints from +10s to +1h for every tracked candidate. `maineiac summary` gives the base rate any entry rule must beat; `--by <field>` splits outcomes by socials, dev buy share, market cap, `creator_nth`, and more.
 - Live execution lifecycle `pending → sent → open`: the position row is written before the broadcast, confirmed via `getSignatureStatuses`, filled from the transaction's balance changes, and a reconciler finishes anything left in flight. Sells follow the same path. Exactly one seller can claim a position; a position is sold only in the mode it was opened in; the dedup set survives restarts.
 - Persistence, learner, risk governor, Telegram digest, alpha URL parsing, and analytics, with sim-replay rows excluded from all of them unless `LEARNING_INCLUDE_SIM=true`.
+- The bonding-curve decoder has been checked against live accounts (`python scripts/verify_curve_decode.py`, or `maineiac verify`). Doing so corrected three things that had been assumed: the ordinary curve is 125 bytes, the pump fee is 1.25% (not 1%), and curves quoted in assets other than SOL must not have their reserves read as SOL. Mayhem-mode and non-SOL curves are now split out rather than averaged in.
 - Loop liveness: the scanner, trader, and journal loops each record a heartbeat, and `GET /health` reports how long ago, against a per-loop budget. It answers **503** once one is stale, so `curl -fsS` or an uptime monitor catches a stall with no glue. `maineiac status` prints the same verdict. The loops are written so they cannot crash, which means a stall would otherwise be completely silent — a socket that stays open but stops delivering looks exactly like a quiet market.
+
+- Token metadata (`bot/metadata.py`): opens the `uri` every launch already carries and records what it claims about itself, including socials. Rate-limit aware; 429s are treated as transient and avoided rather than retried blindly.
+- Graduation tracking (`bot/pools.py`): a token that fills its curve migrates to a PumpSwap pool and the curve account is wiped, so the journal would otherwise lose sight of it at exactly the wrong moment. Pool derivation was verified on-chain 2026-09-12; reserves are read at fixed ages after graduation into `graduation_path`.
+- First-minute buyers (`bot/early_trades.py`): for launches that look interesting at 30–60s, reads the curve's own transactions and parses pump's `TradeEvent` (discriminator verified on-chain 2026-09-10) for distinct wallets, same-slot bundling, single-wallet concentration, and when the creator first sold.
+- Protocol drift watch (`bot/protocol_watch.py`): checks curve account shape, reserve offsets, and feed integrity on every read the bot already makes, plus a ten-minute poll of the accounts a protocol change must touch. Three unannounced pump.fun changes landed in one week; this is how the next one gets noticed in hours rather than days. It never changes what the bot does.
 
 **Fixed in PR #11 (previously would have lost money)**
 
@@ -30,11 +38,19 @@ Honest state of the repo as of the loop-liveness branch (2026-09-07). Read this 
 - **Copy trading is off by default and cannot fire if enabled.** The copier reads `accountKeys` from a `logsNotification` that does not carry it and looks for `outputMint` in program logs where it does not appear. If those two parses were fixed without a per-wallet budget it would blind-buy 0.5 SOL on every swap, sells included, of a watched wallet. It is not started unless `COPY_TRADING_ENABLED=true`.
 - **Alpha auto-snipe is unreachable at default thresholds** (alpha candidates score about 20 plus `alpha_score × 5`).
 - **The live path has not been run against mainnet.** Every live-path test runs against fakes. Test it with a tiny amount first.
-- **The bonding-curve account decoding has not been checked against a live account.** Run `python scripts/verify_curve_decode.py` once on the first day; it derives the PDA, decodes the live account, and compares to PumpPortal's market cap.
 - Jupiter's keyless tier is throttled to 0.5 requests/second and `/swap/v1` is marked unmaintained. `JUPITER_API_KEY` is now sent when set, 429s are logged instead of swallowed, and the endpoint URLs can be overridden for Swap V2. Open positions still on their bonding curve are priced from the curve account, not Jupiter, so the throttle no longer affects stop-losses on fresh tokens; graduated tokens still use Jupiter.
 - Learner recommendations, per-wallet adjustments, and hour/day-of-week buckets fit noise at their current sample floors; treat `GET /learning` as descriptive, not prescriptive.
 
-**Recommended way to run it today:** paper mode, `AUTO_SNIPE=false`, for two to four weeks, then read `python -m bot.journal --summary` and decide with data whether to rebuild the entry around the Pump program or repurpose the stack (see `REVIEW.md` §3.1 and §3.2, Action 5).
+**Recommended way to run it today:** paper mode with `AUTO_SNIPE=false`, collecting journal data. Nothing auto-buys in this configuration; the bot is a measurement instrument first. When the sample is large enough, `maineiac summary`, `maineiac summary --by <field>` and `maineiac sweep` are the three commands that answer whether any entry or exit rule clears the base rate. That answer is the input to `REVIEW.md` §3.1–§3.2 (Action 5): rebuild the entry around the pump.fun program, or repurpose the stack.
+
+### What the journal has shown so far
+
+Two structures worth knowing before reading any other number, both from live data rather than assumption:
+
+- **Price at 30 seconds is a real signal and a useless filter.** 77% of tokens that go on to graduate are already at 1.5x thirty seconds after launch — mixed with roughly seven times as many that reach 1.5x and then collapse. Price alone cannot separate them, which is why `early_trades.py` exists: the candidate discriminator is *who* was buying, not how fast it moved.
+- **The tail is after graduation, not on the curve.** The first two graduates followed into their PumpSwap pools were at 5.9x and 104x their graduation price. If that holds with sample size, an exit that closes at graduation is closing exactly where the payoff starts.
+
+Neither is a strategy yet. Both are reasons the original design — snipe the launch, take profit at 2x on the curve — was aimed at the wrong part of the distribution.
 
 ## Features
 
@@ -84,16 +100,28 @@ maineiac-snipe/
 │   ├── settlement.py     ← Live tx send / confirm / fill readback / reconciler
 │   ├── risk_governor.py  ← Drawdown / loss-streak brake on auto entries
 │   ├── digest.py         ← Periodic Telegram learning digest
+│   ├── health.py         ← Loop heartbeats behind GET /health (503 when stale)
+│   ├── metadata.py       ← Fetch what each launch says about itself (socials)
+│   ├── pools.py          ← Follow graduates into their PumpSwap pool
+│   ├── early_trades.py   ← Who bought in the first minute, read from the chain
+│   ├── protocol_watch.py ← Notice pump.fun changing under us
+│   ├── console.py        ← Keep emoji log lines alive on a redirected Windows stdout
 │   └── notifications.py  ← Telegram notification system
 ├── api/
 │   ├── server.py         ← FastAPI server (REST API + background tasks)
 │   └── security.py       ← Request gate (host, JSON-only, bearer token)
 ├── scripts/
-│   └── verify_curve_decode.py ← one-command live check of the bonding-curve decoder
+│   ├── verify_curve_decode.py ← one-command live check of the bonding-curve decoder
+│   ├── export_viz.py     ← snapshot the journal for a published chart
+│   ├── probe_health.py   ← watchdog: poll /health, alert on edges only
+│   ├── setup_telegram.py ← finish alert setup without pasting a token
+│   ├── backup_db.py      ← back up the journal database
+│   ├── install_task.ps1  ← Windows: run the bot from a logon task
+│   └── backfill_*.py     ← one-off backfills (curve kind, graduation price)
 ├── tests/                ← offline tests (run: python -m unittest discover -s tests)
 ├── review/agents/        ← Five panel reports behind REVIEW.md
 ├── .github/workflows/    ← CI: runs the test suite on every push
-├── maineiac.bat / .sh    ← shortcut: maineiac start | doctor | status | summary | sweep | verify
+├── maineiac.bat / .sh    ← shortcut: start | doctor | status | summary | sweep | verify | telegram | restart
 ├── START.bat             ← double-click: preflight + API + dashboard + browser
 ├── CHEATSHEET.md         ← commands, FAQ, troubleshooting
 ├── fixtures/
@@ -277,7 +305,9 @@ python -m unittest tests.test_alpha_source -v
 The bot records **every candidate it sees, bought or not**, so any entry or exit rule can be evaluated against the real base rate without trading it.
 
 - `decisions` table: one row per candidate at the moment it is scored, with the raw PumpPortal `newToken` fields (`traderPublicKey`, `initialBuy`, `solAmount`, `vSolInBondingCurve`, `vTokensInBondingCurve`, `bondingCurveKey`, `uri`, ...), the score arithmetic and gate, the decision (`SNIPE`, `SKIP_BELOW_GATE`, `SKIP_AUTO_OFF`, `SKIP_PAUSED`, `SKIP_COOLDOWN`, `SKIP_GOVERNOR`), and the result of any snipe attempt. A `decision_id` is carried into the position, `trade_features`, and every later event.
-- `candidate_path` table: the bonding-curve reserves and price at `PATH_CHECKPOINTS_SECONDS` (default +30s, +1m, +5m, +15m, +60m) for every tracked candidate, read directly from the curve account with one `getMultipleAccounts` call per tick. Checkpoint 0 is the WebSocket message itself.
+- `candidate_path` table: the bonding-curve reserves and price at `PATH_CHECKPOINTS_SECONDS` (twelve checkpoints by default: 10, 20, 30, 45, 60, 120, 180, 300, 600, 900, 1800, 3600 seconds) for every tracked candidate, read directly from the curve account with one `getMultipleAccounts` call per tick. Checkpoint 0 is the WebSocket message itself.
+- `graduation_path` table: for tokens that complete their curve, the PumpSwap pool's reserves at fixed ages after migration, so the journal does not stop at the moment the curve is wiped.
+- `early_trades` table: one row per selected launch with first-minute buyer counts, same-slot (bundled) buys, single-wallet concentration, and creator sell timing.
 - `data/journal/events.jsonl`: append-only event stream (`candidate`, `snipe_result`, `sell`, `sell_failed`, `stranded`) keyed by `decision_id`. This is the 2am record.
 - An open position with no price for `NO_PRICE_STRANDED_MINUTES` is marked **STRANDED** (CRITICAL log, Telegram, persisted). It is kept, not sold, but it is no longer an invisible hold.
 

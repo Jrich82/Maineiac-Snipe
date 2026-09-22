@@ -1,5 +1,7 @@
 # Maineiac-Snipe Cheat Sheet
 
+Picking this up cold? [`HANDOFF.md`](HANDOFF.md) is the orientation doc; this file is the day-to-day reference.
+
 Everything runs through one command. On Windows use `maineiac <command>` (or double-click `START.bat`). On macOS/Linux use `./maineiac.sh <command>`. Both call `python -m bot.cli <command>`.
 
 ## 1. First-time setup (once)
