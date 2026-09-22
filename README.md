@@ -140,6 +140,8 @@ maineiac-snipe/
 
 One command does everything. Windows: `maineiac <command>` (or double-click `START.bat`). macOS/Linux: `./maineiac.sh <command>`. Full command list, FAQ, and troubleshooting: **[CHEATSHEET.md](CHEATSHEET.md)**.
 
+> **In PowerShell, prefix it with `.\`** — `.\maineiac status`. PowerShell will not run a program from the current folder otherwise, and reports *"maineiac is not recognized"* even though the file is there. `python -m bot.cli <command>` always works.
+
 ```powershell
 pip install -r requirements.txt
 copy .env.example .env             # paper mode by default; nothing to edit to start

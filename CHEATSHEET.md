@@ -2,7 +2,22 @@
 
 Picking this up cold? [`HANDOFF.md`](HANDOFF.md) is the orientation doc; this file is the day-to-day reference.
 
-Everything runs through one command. On Windows use `maineiac <command>` (or double-click `START.bat`). On macOS/Linux use `./maineiac.sh <command>`. Both call `python -m bot.cli <command>`.
+Everything runs through one command.
+
+```powershell
+cd C:\dev\Maineiac-Snipe     # wherever you cloned it
+.\maineiac status            # note the .\
+```
+
+**PowerShell needs the `.\` prefix.** It does not run programs from the current
+folder unless you say so, so `maineiac status` fails with *"maineiac is not
+recognized"* even though the file is right there. `.\maineiac status` works.
+Command Prompt and the `START.bat` double-click do not need it. On macOS/Linux
+it is `./maineiac.sh <command>`. All of them call `python -m bot.cli <command>`,
+which also always works.
+
+Every `maineiac ...` example below is written without the prefix for
+readability — add `.\` if you are in PowerShell.
 
 ## 1. First-time setup (once)
 
@@ -129,7 +144,7 @@ You're on the keyless tier (0.5 requests/second). Get a free key at portal.jup.a
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `maineiac` is not recognized | Not in the repo folder, or Python not on PATH | `cd` into the repo; use `python -m bot.cli <cmd>`; install Python 3.10+ with "Add to PATH" |
+| `maineiac` is not recognized (PowerShell) | PowerShell does not run programs from the current folder without `.\` | Use `.\maineiac <cmd>`. Still failing? You are in the wrong folder (`cd C:\dev\Maineiac-Snipe`), or Python is not on PATH — `python -m bot.cli <cmd>` works either way |
 | `[FAIL] packages missing ...` | Dependencies not installed | `pip install -r requirements.txt` |
 | `cannot import name 'TxOpts'` | Old code with a new `solana` package | Pull latest; requirements are pinned now |
 | Dashboard shows "Disconnected" | API not running, or wrong port | `maineiac start`; check the API window; `maineiac doctor` |
