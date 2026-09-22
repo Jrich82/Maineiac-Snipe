@@ -309,6 +309,12 @@ def decode_bonding_curve(data_b64: str) -> dict[str, Any]:
     }
 
 
+class RpcRateLimited(RuntimeError):
+    """The RPC answered 429. Distinguished so the caller can back off rather
+    than retry at full rate, which is what turned one throttled request into a
+    nine-hour outage: every tick re-sent the same ~420 keys and was rejected."""
+
+
 async def fetch_accounts(keys: list[str], client: httpx.AsyncClient | None = None,
                          data_slice: tuple[int, int] | None = None) -> list[dict | None]:
     """
@@ -335,7 +341,10 @@ async def fetch_accounts(keys: list[str], client: httpx.AsyncClient | None = Non
             # into the message, and this exception is written to events.jsonl
             # and surfaced at GET /logs and GET /health.
             if resp.status_code >= 400:
-                raise RuntimeError(f"rpc HTTP {resp.status_code} from {cfg.redact_url(cfg.RPC_URL)}")
+                msg = f"rpc HTTP {resp.status_code} from {cfg.redact_url(cfg.RPC_URL)}"
+                if resp.status_code == 429:
+                    raise RpcRateLimited(msg)
+                raise RuntimeError(msg)
             body = resp.json()
             if "error" in body:
                 raise RuntimeError(f"rpc error: {body['error']}")
@@ -490,6 +499,19 @@ def tick_alive(st: dict[str, int]) -> bool:
     return st["written"] > 0 or st["due"] == 0
 
 
+def backoff_delay(fails: int, tick: float, ceiling: float) -> float:
+    """
+    Seconds to wait before the next tick. Normal cadence while healthy, then
+    doubling from there to `ceiling`. A throttled RPC answers 429 to every
+    request it refuses, so retrying at full rate both fails and keeps the
+    limiter saturated; nine hours of that cost ~33,500 rejected requests and
+    recovered nothing.
+    """
+    if fails <= 0:
+        return float(tick)
+    return float(min(ceiling, tick * (2 ** min(fails, 16))))
+
+
 async def run_path_logger():
     """Background task: tick every PATH_TICK_SECONDS. Never crashes the bot."""
     from bot import state
@@ -500,6 +522,8 @@ async def run_path_logger():
     tick = max(2, int(getattr(cfg, "PATH_TICK_SECONDS", 5)))
     state.log("INFO", f"Journal path logger started — checkpoints {checkpoints()} s, tick {tick}s, "
                       f"events at {journal_dir() / 'events.jsonl'}")
+    ceiling = max(tick, int(getattr(cfg, "PATH_BACKOFF_MAX_SECONDS", 300)))
+    fails = 0
     async with httpx.AsyncClient(timeout=10.0) as client:
         while True:
             try:
@@ -507,16 +531,26 @@ async def run_path_logger():
                 if st["errors"]:
                     state.log("WARN", f"Journal path tick: {st}")
                 if tick_alive(st):
+                    if fails:
+                        state.log("INFO", f"Journal path logger recovered after {fails} failed tick(s)")
+                    fails = 0
                     health.beat("journal", f"due={st['due']} written={st['written']}")
                 else:
                     # Had work, wrote nothing — almost always a dead or throttled
                     # RPC. Deliberately not a beat: a journal that cannot read
                     # the chain must surface as stale.
+                    fails += 1
                     health.note("journal", f"tick wrote nothing: {st}")
             except Exception as e:
+                fails += 1
                 state.log("WARN", f"Journal path logger error: {e}")
                 health.note("journal", f"error: {str(e)[:120]}")
-            await asyncio.sleep(tick)
+            delay = backoff_delay(fails, tick, ceiling)
+            if fails == 1 or (fails > 1 and delay >= ceiling and backoff_delay(fails - 1, tick, ceiling) < ceiling):
+                # Once on the way down and once on hitting the floor. Retrying a
+                # throttled RPC every tick is what keeps it throttled.
+                state.log("WARN", f"Journal path logger backing off to {delay:.0f}s after {fails} failed tick(s)")
+            await asyncio.sleep(delay)
 
 
 # ── Summary (the first analysis: unconditional path distribution) ───────────

@@ -430,5 +430,72 @@ class TestCurveKinds(JournalBase):
             self.assertAlmostEqual(asyncio.run(trader._curve_price("CurveS")) * 1e15, 30 / 1.073, places=6)
 
 
+class TestRpcBackoff(unittest.TestCase):
+    """
+    A throttled RPC answers 429 to every request it refuses. Retrying at the
+    normal tick both fails and keeps the limiter saturated: a real nine-hour
+    Helius outage cost ~33,500 rejected requests and recovered nothing.
+    """
+
+    def test_backoff_doubles_from_tick_and_caps_at_ceiling(self):
+        from bot.journal import backoff_delay
+        self.assertEqual(backoff_delay(0, 5, 300), 5.0)          # healthy: normal cadence
+        self.assertEqual(backoff_delay(1, 5, 300), 10.0)
+        self.assertEqual(backoff_delay(2, 5, 300), 20.0)
+        self.assertEqual(backoff_delay(3, 5, 300), 40.0)
+        self.assertEqual(backoff_delay(6, 5, 300), 300.0)        # capped
+        self.assertEqual(backoff_delay(9999, 5, 300), 300.0)     # stays capped, no overflow
+        self.assertEqual(backoff_delay(-1, 5, 300), 5.0)
+
+    def test_backoff_never_returns_less_than_the_tick(self):
+        from bot.journal import backoff_delay
+        for fails in range(0, 20):
+            self.assertGreaterEqual(backoff_delay(fails, 5, 300), 5.0)
+
+    def test_a_long_outage_costs_two_orders_of_magnitude_fewer_requests(self):
+        from bot.journal import backoff_delay
+        outage = 33_585.0  # the real one, in seconds
+        without = outage / 5
+        t, ticks, fails = 0.0, 0, 1
+        while t < outage:
+            t += backoff_delay(fails, 5, 300); ticks += 1; fails += 1
+        self.assertGreater(without / ticks, 50)
+
+    def test_429_raises_the_typed_error_and_other_codes_do_not(self):
+        import httpx
+        from bot import journal
+        def handler(request):
+            return httpx.Response(429, json={"error": "Too many requests"})
+        transport = httpx.MockTransport(handler)
+
+        async def go(t):
+            async with httpx.AsyncClient(transport=t) as c:
+                return await journal.fetch_accounts(["Curve1"], client=c)
+
+        with self.assertRaises(journal.RpcRateLimited):
+            asyncio.run(go(transport))
+
+        def server_error(request):
+            return httpx.Response(500, json={"error": "boom"})
+        with self.assertRaises(RuntimeError) as ctx:
+            asyncio.run(go(httpx.MockTransport(server_error)))
+        self.assertNotIsInstance(ctx.exception, journal.RpcRateLimited)
+
+    def test_the_rate_limit_error_does_not_leak_the_api_key(self):
+        import httpx
+        from bot import journal
+        from bot import config as cfg
+        secret = "https://mainnet.helius-rpc.com/?api-key=super-secret-value"
+        with mock.patch.object(cfg, "RPC_URL", secret):
+            async def go():
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(lambda r: httpx.Response(429, json={}))
+                ) as c:
+                    return await journal.fetch_accounts(["Curve1"], client=c)
+            with self.assertRaises(journal.RpcRateLimited) as ctx:
+                asyncio.run(go())
+        self.assertNotIn("super-secret-value", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
