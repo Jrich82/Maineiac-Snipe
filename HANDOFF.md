@@ -88,10 +88,23 @@ Three layers, roughly:
   curves, and a feed sending the wrong account for one launch in eight all
   landed in a single week, each found days late by hand.
 
-## The open question
+## The question that is now answered
 
-`REVIEW.md` Action 5: rebuild the entry around the pump.fun program, or
-repurpose the stack into something with a clearer payoff.
+`REVIEW.md` §4 (2026-09-22): **the curve-phase strategy is dead**, decided on
+404,983 journaled candidates. Nine launches in ten end an hour at or below their
+launch price; 1.1% reach what the default take-profit needs against 10.7%
+reaching the stop-loss, at every checkpoint. Expected value of the default rule
+is roughly −5.5% per trade.
+
+Do not rebuild scoring so the scanner starts buying launches. The fail-closed
+scorer is a correct answer now, not a placeholder.
+
+**What is still open:** post-graduation pools (`pools.py` — the first two
+graduates read by hand were at 5.9x and 104x their graduation price) and whether
+first-minute buyer structure separates the ~4% that spike (`early_trades.py`).
+Both are measured by machinery that already exists.
+
+### Re-deriving it
 
 The three commands that inform it:
 
@@ -105,15 +118,26 @@ The decision rule: **if no exit rule clears the base rate on median, no entry
 filter fixes that.** Rank on median and p10, never mean — memecoin returns are
 fat-tailed and the mean is one lucky path.
 
-There is a standing risk worth naming: measurement can become the project. The
-instrument is good; at some point it has to produce a verdict.
+The standing risk this project carried — that measurement becomes the project
+and never produces a verdict — has been discharged once. It applies again to the
+two open questions above: give each one a number it has to clear and a date.
 
 ## Outstanding work, roughly by priority
 
-- **(blocked on data)** Action 5 decision, then either the rebuild or the pivot.
-- **(blocked on data)** Rebuild scoring on fields that exist: creator buy share,
-  `creator_nth`, socials from metadata, `vSolInBondingCurve`, and whatever
-  `early_trades` turns up.
+- **Post-graduation analysis.** `graduation_path` is collecting; the question is
+  whether the 5.9x/104x pair survives sample size, and what entering at
+  graduation and exiting at a fixed age would have returned. This is where the
+  evidence still points.
+- **Read `early_trades` against outcomes.** Does buyer structure separate the
+  spikes that hold from the ones that fade? If not, the entry side is closed.
+- **Bonk is unmeasured**: 55,654 of 404,983 candidates (14%) arrive with no
+  bonding-curve key and are never priced. Close the gap or declare it out of
+  scope; 14% of the feed being invisible is not a footnote.
+- **Confirm the verdict on paths** with `maineiac sweep`. §4 is decided on
+  point-in-time checkpoint readings; the sweep is path-aware and had not been
+  read when §4 was written.
+- ~~Rebuild scoring so the scanner buys launches~~ — ruled out by §4. The
+  fail-closed scorer is a correct answer, not a placeholder.
 - Freeze the learner's noisy outputs (hour/DOW buckets, 3-trade wallet
   adjustments, `MIN_SCORE` recommendations) until n ≥ 100 per cell.
 - Curve-math paper fills. `paper_broker.py` still fills from a Jupiter quote

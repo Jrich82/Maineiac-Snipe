@@ -41,12 +41,15 @@ Honest state of the repo as of 2026-09-22 (`main` at `601b91e`). Read this befor
 - Jupiter's keyless tier is throttled to 0.5 requests/second and `/swap/v1` is marked unmaintained. `JUPITER_API_KEY` is now sent when set, 429s are logged instead of swallowed, and the endpoint URLs can be overridden for Swap V2. Open positions still on their bonding curve are priced from the curve account, not Jupiter, so the throttle no longer affects stop-losses on fresh tokens; graduated tokens still use Jupiter.
 - Learner recommendations, per-wallet adjustments, and hour/day-of-week buckets fit noise at their current sample floors; treat `GET /learning` as descriptive, not prescriptive.
 
-**Recommended way to run it today:** paper mode with `AUTO_SNIPE=false`, collecting journal data. Nothing auto-buys in this configuration; the bot is a measurement instrument first. When the sample is large enough, `maineiac summary`, `maineiac summary --by <field>` and `maineiac sweep` are the three commands that answer whether any entry or exit rule clears the base rate. That answer is the input to `REVIEW.md` §3.1–§3.2 (Action 5): rebuild the entry around the pump.fun program, or repurpose the stack.
+**Recommended way to run it today:** paper mode with `AUTO_SNIPE=false`, collecting journal data. Nothing auto-buys in this configuration; the bot is a measurement instrument first.
+
+**The curve-phase strategy has been decided against, on the data.** 405,000 journaled launches say the 90th percentile outcome one hour after launch is break-even (1.000x), with 1.1% reaching what the default take-profit needs and 10.7% reaching what the stop-loss needs — losers outnumber winners ten to one, at every checkpoint. Do not rebuild scoring to make the scanner buy launches; the fail-closed scorer is now a correct answer rather than a placeholder. The full verdict, arithmetic and caveats are in [`REVIEW.md`](REVIEW.md) §4. What remains open is post-graduation (`pools.py`) and first-minute buyer structure (`early_trades.py`).
 
 ### What the journal has shown so far
 
 Two structures worth knowing before reading any other number, both from live data rather than assumption:
 
+- **Nine launches in ten end an hour at or below where they started.** The 90th percentile outcome is 1.000x and the median is 0.990x. The median launch sits at *exactly* 1.0x for its first three minutes, which on a bonding curve means nobody traded it at all: the dominant outcome is silence, not a rug and not a moon.
 - **Price at 30 seconds is a real signal and a useless filter.** 77% of tokens that go on to graduate are already at 1.5x thirty seconds after launch — mixed with roughly seven times as many that reach 1.5x and then collapse. Price alone cannot separate them, which is why `early_trades.py` exists: the candidate discriminator is *who* was buying, not how fast it moved.
 - **The tail is after graduation, not on the curve.** The first two graduates followed into their PumpSwap pools were at 5.9x and 104x their graduation price. If that holds with sample size, an exit that closes at graduation is closing exactly where the payoff starts.
 
