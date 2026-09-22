@@ -204,3 +204,129 @@ Agent 5's closing idea is the one thing in these five reports that Jon has proba
 ### 3.6 Mainnet right now?
 
 Flagged once, plainly: with `PAPER_MODE=false`, `CONFIRM_LIVE=YES`, and a funded key, the dashboard's Snipe button (no confirmation) spends `BUY_AMOUNT_SOL` or any `amount_sol` posted to `/snipe`, the position stop-losses within ten seconds because of the units bug, and both legs are sandwich targets at 1500 bps tolerance. There is no daily loss cap, no exposure cap, and the only brake pauses auto entries only. Two of the money-moving endpoints are reachable by a form post from any website. Do not set `CONFIRM_LIVE=YES` until Actions 1 and 2 are done and the units test passes.
+
+---
+
+## Phase 4: Action 5 decided (2026-09-22)
+
+§3.2 left Action 5 open pending data: rebuild the entry around the pump.fun
+program, or repurpose the stack. The journal has now collected **404,983
+candidates**, and the answer is not close.
+
+### 4.1 The verdict
+
+**The curve-phase strategy is dead. Do not rebuild the entry to trade launches
+on the bonding curve.**
+
+Ordinary SOL curves, one hour after launch (n = 209,655):
+
+| measure | value |
+|---|---|
+| 90th percentile outcome | **1.000x** |
+| median | 0.990x |
+| 10th percentile | 0.812x |
+| ≥ 2.35x (what the default TP needs after slippage) | **1.1%** |
+| ≤ 0.824x (what the default SL needs) | **10.7%** |
+| graduated by this point | 0.9% |
+
+**The 90th percentile outcome is break-even.** Nine launches in ten are at or
+below their launch price an hour later. A strategy that buys launches has to
+land in the top decile merely to avoid losing, and pays fees on every attempt.
+
+Expected value of the default TP/SL, with the arithmetic shown so it can be
+argued with:
+
+```
+ 1.1%  reach take-profit   × +100%                    = +1.1%
+10.7%  reach stop-loss     ×  −30%                    = −3.2%
+88.2%  neither, drift at the median                   = −0.9%
+100%   pump fee 1.25% each way, ignoring slippage     = −2.5%
+                                                        ───────
+                                                        ≈ −5.5% per trade
+```
+
+Losers outnumber winners **ten to one**. This is not a threshold that can be
+tuned. The ratio is negative at every checkpoint, including the earliest and
+most favourable:
+
+| checkpoint | ≥2.35x | ≤0.824x | p90 |
+|---|---|---|---|
+| +10s | 2.5% | 3.9% | 1.357 |
+| +30s | 2.8% | 5.9% | 1.231 |
+| +60s | 2.8% | 6.9% | 1.158 |
+| +5m | 2.2% | 9.2% | 1.032 |
+| +1h | 1.1% | 10.7% | 1.000 |
+
+The window where upside beats downside does not exist in 405,000 launches.
+
+### 4.2 Why the original design aimed at the wrong thing
+
+The median launch sits at **exactly 1.0x** for the first three minutes. On a
+bonding curve the price only moves when somebody trades, so a median of exactly
+1.0 means *the median launch is never traded at all*. The dominant outcome is
+not a rug and not a moon — it is silence. "Snipe the launch, take profit at 2x
+on the curve" was built for a bimodal distribution that the data does not show.
+
+### 4.3 What this rules out, and what it does not
+
+**Ruled out by the data:**
+
+- Trading ordinary SOL curves on any fixed TP/SL at these horizons.
+- Mayhem-mode curves, twice over. They look better on the upside (≥2x at 8.2%
+  versus 1.2%) and are the most attractive trap in the dataset: median 0.330x
+  at one hour, 48.8% below half, 37.3% below a fifth, p10 of 0.0066. `journal.py`
+  already flags their prices as quoted but not realisable — those curves hold
+  almost no real SOL — so the upside is not collectable either.
+
+**Not ruled out, because the curve data cannot see it:**
+
+- **Post-graduation pools.** The curve account is wiped at migration, which is
+  exactly where `pools.py` picks up, and the first two graduates read by hand
+  were at **5.9x and 104x their graduation price**. Only ~0.9% of launches
+  graduate within an hour, so this is a small, selective cohort — which is the
+  point. It is the one place in this market where the surviving evidence points
+  at a payoff, and it is measured by machinery that already exists.
+- **Whether first-minute buyer structure separates the ~4% that spike.**
+  `early_trades.py` exists for this and has not yet been read against outcomes.
+
+### 4.4 Caveats on the above
+
+- These are **point-in-time readings at checkpoints**, so they undercount
+  launches that touched 2.35x between checkpoints and fell back. `bot/sweep.py`
+  simulates the path properly and is the rigorous confirmation. It had not been
+  read when this was written. It is not expected to overturn the verdict: no
+  exit rule recovers a distribution whose 90th percentile is break-even, since
+  the winners would have to average enough to carry the other 99%, and the
+  curve caps them at graduation.
+- **Bonk is unmeasured.** 55,654 of the 404,983 candidates (14%) arrive with no
+  bonding-curve key and are never priced. The verdict covers pump.fun only.
+- 16,592 curves were unread at the time of writing, a backlog from a journal
+  stall, not a sampling decision.
+- 6,624 SOL curves were already complete at first reading — a dev buy large
+  enough to finish the curve in the create transaction. They are untradeable
+  and excluded from the outcome rates above.
+
+### 4.5 What to do
+
+1. **Do not** rebuild scoring to make the scanner buy launches. The fail-closed
+   scorer keeping `AUTO_SNIPE` unreachable is now a correct answer, not a
+   placeholder waiting on better features.
+2. **Point the instrument at post-graduation.** `pools.py` collects
+   `graduation_path` already; the question is whether the 5.9x/104x pair
+   survives sample size, and what an entry at graduation and an exit at fixed
+   ages would have returned.
+3. **Read `early_trades` against outcomes** to see whether buyer structure
+   separates the spikes that hold from the ones that fade. If it does not, the
+   entry side of this market is closed and Agent 5's pivot is the remaining
+   path.
+4. **Close the Bonk gap or declare it out of scope.** 14% of the feed being
+   invisible is not a footnote.
+
+### 4.6 What this cost and what it bought
+
+Two weeks of collection proved the thing the bot was originally built to do
+does not work, using 405,000 of the author's own observations rather than three
+reviewers' opinions. That is Action 5 completed the way it was supposed to be:
+a decision made from evidence, cheaply, with no SOL at risk. The instrument
+that produced it is the durable asset, and it is now pointed at the only part
+of this market where the evidence still suggests a payoff.

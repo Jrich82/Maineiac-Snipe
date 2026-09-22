@@ -1,6 +1,23 @@
 # Maineiac-Snipe Cheat Sheet
 
-Everything runs through one command. On Windows use `maineiac <command>` (or double-click `START.bat`). On macOS/Linux use `./maineiac.sh <command>`. Both call `python -m bot.cli <command>`.
+Picking this up cold? [`HANDOFF.md`](HANDOFF.md) is the orientation doc; this file is the day-to-day reference.
+
+Everything runs through one command.
+
+```powershell
+cd C:\dev\Maineiac-Snipe     # wherever you cloned it
+.\maineiac status            # note the .\
+```
+
+**PowerShell needs the `.\` prefix.** It does not run programs from the current
+folder unless you say so, so `maineiac status` fails with *"maineiac is not
+recognized"* even though the file is right there. `.\maineiac status` works.
+Command Prompt and the `START.bat` double-click do not need it. On macOS/Linux
+it is `./maineiac.sh <command>`. All of them call `python -m bot.cli <command>`,
+which also always works.
+
+Every `maineiac ...` example below is written without the prefix for
+readability — add `.\` if you are in PowerShell.
 
 ## 1. First-time setup (once)
 
@@ -127,7 +144,7 @@ You're on the keyless tier (0.5 requests/second). Get a free key at portal.jup.a
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `maineiac` is not recognized | Not in the repo folder, or Python not on PATH | `cd` into the repo; use `python -m bot.cli <cmd>`; install Python 3.10+ with "Add to PATH" |
+| `maineiac` is not recognized (PowerShell) | PowerShell does not run programs from the current folder without `.\` | Use `.\maineiac <cmd>`. Still failing? You are in the wrong folder (`cd C:\dev\Maineiac-Snipe`), or Python is not on PATH — `python -m bot.cli <cmd>` works either way |
 | `[FAIL] packages missing ...` | Dependencies not installed | `pip install -r requirements.txt` |
 | `cannot import name 'TxOpts'` | Old code with a new `solana` package | Pull latest; requirements are pinned now |
 | Dashboard shows "Disconnected" | API not running, or wrong port | `maineiac start`; check the API window; `maineiac doctor` |
@@ -139,6 +156,7 @@ You're on the keyless tier (0.5 requests/second). Get a free key at portal.jup.a
 | Health says `STALE journal` | Path ticks are erroring — almost always the RPC | `maineiac doctor` → `rpc`. A journal that cannot read the chain records candidates with no price paths, which makes the whole run useless |
 | `[FAIL] rpc ... placeholder key` | `.env` still has the `.env.example` RPC_URL | Put a real Helius/QuickNode key in `RPC_URL`. Paper mode needs it too: curve prices come from the RPC |
 | `Jupiter rate limit (429)` in the log | Keyless tier | Set `JUPITER_API_KEY` |
+| Health says `journal ... tick wrote nothing`, log shows `rpc HTTP 429` | The Solana RPC is throttling or its monthly quota is spent. Checkpoints missed by more than `PATH_GRACE_SECONDS` are skipped, not backfilled, so this loses data for as long as it lasts | Check the provider dashboard for quota first — a spent monthly allowance 429s everything until it resets. The logger backs off to `PATH_BACKOFF_MAX_SECONDS` (default 300s) on its own, so it will recover unattended once the limit clears |
 | `blocked by hard limits: ...` | A cap did its job | Read the reason; raise the cap only if you mean it; daily loss resets at 00:00 UTC |
 | `Risk governor blocked snipe` | Loss streak / drawdown cooldown | Wait out `RISK_COOLDOWN_MINUTES`, or set `RISK_GOVERNOR_ENABLED=false` (the hard limits still apply) |
 | `Auto-trading PAUSED ... mode` at startup | Positions from the other mode in the DB | Switch back, close them, then switch; or delete `data/maineiac.db` if they're paper leftovers you don't need |

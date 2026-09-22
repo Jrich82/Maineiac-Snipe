@@ -182,6 +182,10 @@ PATH_CHECKPOINTS_SECONDS = os.getenv("PATH_CHECKPOINTS_SECONDS", "10,20,30,45,60
 PATH_LOG_SAMPLE_RATE = float(os.getenv("PATH_LOG_SAMPLE_RATE", "1.0"))  # fraction of non-sniped candidates tracked
 PATH_TICK_SECONDS = int(os.getenv("PATH_TICK_SECONDS", "5"))
 PATH_GRACE_SECONDS = int(os.getenv("PATH_GRACE_SECONDS", "120"))
+# A tick that reads nothing backs off exponentially from PATH_TICK_SECONDS to
+# this ceiling, so a throttled or dead RPC is retried on a sane cadence rather
+# than every tick. Without it a 9-hour outage cost ~33,500 rejected requests.
+PATH_BACKOFF_MAX_SECONDS = int(os.getenv("PATH_BACKOFF_MAX_SECONDS", "300"))
 # Open candidates considered per tick, oldest first so a launch always retires.
 # Peak open count seen is 1,840; a cap below that starves the NEWEST launches of
 # their early readings, which are the ones that matter.
