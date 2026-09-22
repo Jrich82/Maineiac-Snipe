@@ -1,8 +1,17 @@
 """
-digest.py — Periodic Telegram learning + risk digest
+digest.py — Periodic Telegram digest: is it collecting, and is it alive?
 
-Builds a compact HTML summary from learner / risk_governor / paper stats
-and sends it via existing notifications.send_telegram.
+Builds a compact HTML summary from journal liveness / learner / risk_governor
+/ paper stats and sends it via existing notifications.send_telegram.
+
+The journal block leads, because for a bot in measurement mode the trading
+figures are all zero and say nothing. A digest reporting "0 trades, 0 PnL,
+governor normal" was technically true for two weeks while the path logger
+died for nine hours and nobody knew. Liveness and volume are what a
+collection run actually has to report.
+
+Deliberately cheap: this runs on the event loop, and the base rate is a
+one-time finding rather than a daily number — `maineiac summary` answers that.
 
 Does not block trading. Skips send (and logs once) when Telegram is unset.
 """
@@ -124,12 +133,54 @@ def collect_paper_snapshot() -> dict[str, Any]:
     return base
 
 
+def collect_journal_snapshot(
+    hours: float,
+    now: datetime | None = None,
+    *,
+    health_snapshot: dict[str, Any] | None = None,
+    counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """
+    Liveness and collection volume. Pure when health_snapshot/counts are passed.
+
+    Only two questions, both cheap to answer: are the loops beating, and did
+    anything get recorded in the window. A stalled journal and a silent feed
+    look identical in the trading figures, which is why neither was noticed.
+    """
+    out: dict[str, Any] = {"status": "unknown", "stale": [], "loops": {}, "candidates": None}
+    try:
+        if health_snapshot is None:
+            from bot import health
+            health_snapshot = health.snapshot()
+        out["status"] = health_snapshot.get("status", "unknown")
+        out["stale"] = list(health_snapshot.get("stale") or [])
+        out["loops"] = {
+            name: {"status": v.get("status"), "age_seconds": v.get("age_seconds")}
+            for name, v in (health_snapshot.get("loops") or {}).items()
+        }
+        out["uptime_seconds"] = health_snapshot.get("uptime_seconds")
+    except Exception as e:
+        out["error"] = str(e)[:120]
+
+    try:
+        if counts is None:
+            from bot import database as db
+            from bot import journal as _journal
+            since = _journal._iso((now or datetime.utcnow()) - timedelta(hours=hours))
+            counts = db.count_decisions_by("decision", since=since)
+        out["candidates"] = int(sum((counts or {}).values()))
+    except Exception as e:
+        out.setdefault("error", str(e)[:120])
+    return out
+
+
 def build_digest_payload(
     *,
     learning: dict[str, Any] | None = None,
     risk: dict[str, Any] | None = None,
     paper: dict[str, Any] | None = None,
     closed_rows: list[dict] | None = None,
+    journal: dict[str, Any] | None = None,
     window_hours: float | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -171,6 +222,9 @@ def build_digest_payload(
         except Exception:
             closed_rows = []
 
+    if journal is None:
+        journal = collect_journal_snapshot(hours, now=now)
+
     window_rows = trades_closed_in_window(closed_rows or [], hours, now=now)
     window_stats = window_trade_stats(window_rows)
 
@@ -193,6 +247,7 @@ def build_digest_payload(
         "paper": paper,
         "equity_sol": equity_sol,
         "window_stats": window_stats,
+        "journal": journal or {},
         "top_adjustments": top_source_adjustments(adjustments),
         "active_cooldowns": cooldowns,
         "risk": risk or {},
@@ -278,8 +333,30 @@ def build_digest_message(payload: dict[str, Any] | None = None, **kwargs) -> str
     cold = " (cold-start)" if data.get("learning_cold_start") else ""
     sample = data.get("learning_sample_size") or 0
 
+    j = data.get("journal") or {}
+    j_status = str(j.get("status") or "unknown")
+    if j_status == "stale":
+        stale = ", ".join(j.get("stale") or []) or "?"
+        ages = j.get("loops") or {}
+        detail = []
+        for name in (j.get("stale") or []):
+            age = (ages.get(name) or {}).get("age_seconds")
+            detail.append(f"{name} {age/3600:.1f}h" if isinstance(age, (int, float)) and age >= 3600
+                          else f"{name} {age:.0f}s" if isinstance(age, (int, float)) else name)
+        journal_line = f"⚠️ <b>STALE</b>: {', '.join(detail) or stale} — not collecting"
+    elif j_status == "ok":
+        journal_line = "Loops: ok"
+    else:
+        journal_line = f"Loops: {j_status}"
+    cands = j.get("candidates")
+    if cands is not None:
+        journal_line += f" | candidates {cands}"
+        if cands == 0:
+            journal_line += " (nothing recorded)"
+
     lines = [
-        f"<b>Learning Digest</b> ({hours:g}h){cold}",
+        f"<b>Maineiac Digest</b> ({hours:g}h){cold}",
+        journal_line,
         f"Equity ({mode}): {equity_s} | PnL: {pnl_s}",
         f"Closed: {ws.get('trades', 0)} | WR: {ws.get('win_rate', 0)}% | "
         f"PnL: {float(ws.get('total_pnl_sol') or 0):+.4f} SOL",
