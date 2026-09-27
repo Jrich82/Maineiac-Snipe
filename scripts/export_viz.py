@@ -21,10 +21,11 @@ market and get their own block. Curves quoted in another asset (PUMP, USDC,
 tokenized stocks) are left out: their reserves are not SOL, so a ratio against
 the SOL launch price means nothing.
 
-Path sampling keeps every ordinary token that cleared the take-profit threshold
-and a random sample of the rest, because at true proportions the winners are
-invisible. Mayhem has too many winners to keep them all, so those are sampled
-as well. The page says so; the honest rates are in the stats block.
+Path sampling oversamples tokens that cleared the take-profit threshold (up to
+--winner-cap ordinary, 80 Mayhem, chosen at random) against a random sample of
+the rest, because at true proportions the winners are invisible. The cap keeps
+db_paths.json under the artifact store's 256 KB document limit. The page says
+so; the honest rates are in the stats block.
 """
 
 from __future__ import annotations
@@ -52,6 +53,7 @@ TARGET = 2.35          # what a 2x TP needs after slippage on both legs
 STOP = 0.824           # where a 30% stop fires after slippage
 SAMPLE_SEED = 7
 RECORDING_GAP_S = 600  # no launch for this long means the bot was down, not that the market was quiet
+DOC_LIMIT_BYTES = 262144  # the artifact store refuses a larger document
 
 Series = list[tuple[int, float]]
 
@@ -164,7 +166,8 @@ def _recorded_hours(conn: sqlite3.Connection) -> float:
     return round(total / 3600, 1)
 
 
-def build(n_paths: int = 400, n_mayhem: int = 160, mayhem_winner_cap: int = 80) -> dict:
+def build(n_paths: int = 400, n_mayhem: int = 160, mayhem_winner_cap: int = 80,
+          winner_cap: int | None = 500) -> dict:
     conn = sqlite3.connect(f"file:{db.DB_PATH}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
 
@@ -217,7 +220,7 @@ def build(n_paths: int = 400, n_mayhem: int = 160, mayhem_winner_cap: int = 80) 
                 untagged_tracked += 1
 
     rng = random.Random(SAMPLE_SEED)
-    sol, sol_paths = _group(full["sol"], based["sol"], n_paths, None, rng)
+    sol, sol_paths = _group(full["sol"], based["sol"], n_paths, winner_cap, rng)
     mayhem, mayhem_paths = _group(full["mayhem"], based["mayhem"], n_mayhem, mayhem_winner_cap, rng)
     recorded = _recorded_hours(conn)
     graduation = _after_graduation(conn)
@@ -246,11 +249,13 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--paths", type=int, default=400, help="how many ordinary non-winners to sample")
     ap.add_argument("--mayhem-paths", type=int, default=160, help="how many Mayhem non-winners to sample")
+    ap.add_argument("--winner-cap", type=int, default=500,
+                    help="most ordinary winners to draw (0 = all); keeps db_paths.json under the store's limit")
     ap.add_argument("--stdout", action="store_true", help="print instead of writing a file")
     ap.add_argument("--out", default="", help="output path (default: <data dir>/viz.json)")
     args = ap.parse_args()
 
-    payload = build(args.paths, args.mayhem_paths)
+    payload = build(args.paths, args.mayhem_paths, winner_cap=args.winner_cap or None)
     text = json.dumps(payload, separators=(",", ":"))
 
     if args.stdout:
@@ -274,6 +279,9 @@ def main() -> int:
         f = out.parent / name
         f.write_text(json.dumps(obj, separators=(",", ":")), encoding="utf-8")
         print(f"wrote {f}  ({f.stat().st_size // 1024} KB)")
+        if f.stat().st_size > DOC_LIMIT_BYTES:
+            print(f"  WARNING {name} is over the artifact store's {DOC_LIMIT_BYTES // 1024} KB document limit "
+                  f"and will be rejected; lower --paths or --winner-cap")
     w = payload["window"]
     print(f"  window   {w['first'][:16]} -> {w['last'][:16]}  ({w['recorded_hours']}h recorded)")
     for label, g in (("ordinary", payload["groups"]["sol"]), ("mayhem", payload["groups"]["mayhem"])):
