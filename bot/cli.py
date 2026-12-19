@@ -451,6 +451,16 @@ def cmd_summary(args) -> int:
     return main(args.rest)
 
 
+def cmd_kol(args) -> int:
+    from bot.kol_score import main
+    return main(args.rest)
+
+
+def cmd_arb(args) -> int:
+    from bot.arb_scout import main
+    return main(args.rest)
+
+
 def cmd_sweep(args) -> int:
     from bot.sweep import main
     return main(args.rest)
@@ -552,6 +562,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=API_PORT); p.set_defaults(fn=cmd_restart)
     p = sub.add_parser("summary", help="journal base rate (flags pass through)"); p.set_defaults(fn=cmd_summary, passthrough=True)
     p = sub.add_parser("sweep", help="exit-rule sweep (flags pass through)"); p.set_defaults(fn=cmd_sweep, passthrough=True)
+    p = sub.add_parser("kol", help="KOL tracker + scorer: add/list/backfill/report/watch"); p.set_defaults(fn=cmd_kol, passthrough=True)
+    p = sub.add_parser("arb", help="arb scout: scan/add/list/watch/report backrun gaps (never trades)"); p.set_defaults(fn=cmd_arb, passthrough=True)
     p = sub.add_parser("verify", help="live check of the curve decoder"); p.set_defaults(fn=cmd_verify, passthrough=True)
     p = sub.add_parser("metadata", help="backfill token metadata (socials) from each launch's uri")
     p.add_argument("--limit", type=int, default=500, help="how many uris to fetch this run")
