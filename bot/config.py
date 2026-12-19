@@ -288,3 +288,57 @@ LEARNING_DIGEST_INTERVAL_MINUTES = int(os.getenv("LEARNING_DIGEST_INTERVAL_MINUT
 
 
 
+
+# ── KOL tracker + scorer (bot/kol_tracker.py, bot/kol_score.py) ──────────────
+# Watches a curated list of KOL wallets, records every swap they make on any
+# venue, then measures what a follower would actually have got: price sampled
+# at fixed delays after each live buy, the follower flow in the first minute,
+# and a mirror exit when the KOL sells. Measurement only: it never trades.
+KOL_ENABLED = os.getenv("KOL_ENABLED", "false").lower() == "true"
+# Websocket for wake-ups. Empty = derived from RPC_URL (https -> wss), which is
+# right for Helius. Polling still runs as a fallback if the socket drops.
+KOL_WS_URL = os.getenv("KOL_WS_URL", "")
+KOL_POLL_SECONDS = int(os.getenv("KOL_POLL_SECONDS", "60"))
+KOL_TICK_SECONDS = float(os.getenv("KOL_TICK_SECONDS", "1"))
+# Seconds after a KOL buy at which the token's price is sampled from its tape.
+KOL_CHECKPOINTS = os.getenv("KOL_CHECKPOINTS", "2,10,30,60,300,900,3600")
+# A sample taken later than max(KOL_SAMPLE_GRACE_S, 10% of its offset) after it
+# was due is marked missed instead of recorded at the wrong time.
+KOL_SAMPLE_GRACE_S = float(os.getenv("KOL_SAMPLE_GRACE_S", "4"))
+KOL_TAPE_SIGS = int(os.getenv("KOL_TAPE_SIGS", "15"))
+# Follower flow: every swap of the token in this window after the KOL's buy.
+KOL_FLOW_WINDOW_S = int(os.getenv("KOL_FLOW_WINDOW_S", "60"))
+KOL_FLOW_MAX_TX = int(os.getenv("KOL_FLOW_MAX_TX", "300"))
+KOL_BACKFILL_TX = int(os.getenv("KOL_BACKFILL_TX", "1000"))
+# The copier being simulated: how late it gets in, what it pays per side, and
+# how long it holds if the KOL never sells. The delay must be one of the
+# checkpoints. 10s is a fast human or a Fomo tap; 2s is a decent bot.
+KOL_COPY_DELAY_S = int(os.getenv("KOL_COPY_DELAY_S", "10"))
+KOL_COPY_FEE_PCT = float(os.getenv("KOL_COPY_FEE_PCT", "0.5"))
+KOL_COPY_SLIPPAGE_PCT = float(os.getenv("KOL_COPY_SLIPPAGE_PCT", "1.0"))
+KOL_COPY_HORIZON_S = int(os.getenv("KOL_COPY_HORIZON_S", "3600"))
+# Verdicts need this many complete copy samples; below it the report says so.
+KOL_MIN_SAMPLES = int(os.getenv("KOL_MIN_SAMPLES", "20"))
+# "Farmed" = the KOL sold within this many seconds of buying while followers
+# were net buying in the flow window: they sold to the people copying them.
+KOL_FARM_WINDOW_S = int(os.getenv("KOL_FARM_WINDOW_S", "300"))
+
+# ── Arb scout (bot/arb_scout.py) — measures backrun gaps, never trades ──────
+ARB_ENABLED = os.getenv("ARB_ENABLED", "false").lower() == "true"
+ARB_TICK_SECONDS = float(os.getenv("ARB_TICK_SECONDS", "3"))
+# Slots (~0.4s each) between a gap opening and our transaction landing. A home
+# bot seeing it via websocket and sending through Jito is realistically 2-4.
+ARB_OUR_LATENCY_SLOTS = int(os.getenv("ARB_OUR_LATENCY_SLOTS", "3"))
+# What it costs to take a gap: Jito tip (competitive gaps bid most of their
+# profit away here) plus base and priority fee.
+ARB_TIP_SOL = float(os.getenv("ARB_TIP_SOL", "0.0005"))
+ARB_TX_COST_SOL = float(os.getenv("ARB_TX_COST_SOL", "0.00002"))
+# Pools thinner than this (SOL side) are ignored: too small to trade against.
+ARB_MIN_POOL_SOL = float(os.getenv("ARB_MIN_POOL_SOL", "5"))
+# Gaps that live longer than this are probably a fee tier or transfer tax the
+# model does not know about, not free money. Flagged and kept out of totals.
+ARB_SUSPICIOUS_S = float(os.getenv("ARB_SUSPICIOUS_S", "30"))
+# Pool fees in basis points. Defaults, not read per pool: verify them.
+ARB_FEE_BPS_PUMPSWAP = float(os.getenv("ARB_FEE_BPS_PUMPSWAP", "30"))
+ARB_FEE_BPS_RAYDIUM_V4 = float(os.getenv("ARB_FEE_BPS_RAYDIUM_V4", "25"))
+ARB_FEE_BPS_RAYDIUM_CPMM = float(os.getenv("ARB_FEE_BPS_RAYDIUM_CPMM", "25"))

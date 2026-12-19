@@ -111,6 +111,11 @@ async def lifespan(app: FastAPI):
 
     from bot.early_trades import run_early_trades_logger
     tasks.append(asyncio.create_task(run_early_trades_logger(), name="early_trades"))
+
+    from bot.kol_tracker import run_kol_tracker
+    tasks.append(asyncio.create_task(run_kol_tracker(), name="kol"))
+    from bot.arb_scout import run_arb_scout
+    tasks.append(asyncio.create_task(run_arb_scout(), name="arb"))
     app.state.tasks = tasks
 
     from bot.limits import get_state as _limits_state
@@ -418,6 +423,13 @@ def journal_summary(hours: float | None = None):
     """Unconditional path distribution: what fraction of launches reach 1.5x/2x/2.35x or fall to 0.5x by each checkpoint."""
     from bot.journal import summarize
     return summarize(since_hours=hours)
+
+
+@app.get("/kol")
+def kol_report():
+    """KOL scorer: per-wallet KOL P&L vs simulated copier return, and a verdict. Measurement only."""
+    from bot.kol_score import build_report
+    return build_report()
 
 
 @app.get("/learning")
